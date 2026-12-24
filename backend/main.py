@@ -97,6 +97,7 @@ def score_to_xml_string(s: stream.Score, measures_per_line: int = 4) -> str:
     out_bytes = exporter.parse()
     xml_str = out_bytes.decode("utf-8")
 
+    xml_str = xml_str.replace('<ending number="2" type="stop"', '<ending number="2" type="discontinue"')
     return inject_fixed_line_breaks_xml(xml_str, measures_per_line=measures_per_line, has_anacrusis=has_anacrusis)
 
 
@@ -729,12 +730,40 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
 
 
+def _detect_true_staves(ink):
+    """실제 5줄 오선(System) 영역만 정확히 검출합니다."""
+    import numpy as np
+    h, w = ink.shape
+    row_sums = np.sum(ink, axis=1)
+    staff_rows = np.where(row_sums > w * 0.42)[0]
+    if len(staff_rows) < 5:
+        return []
+
+    raw_groups = []
+    st = pr = int(staff_rows[0])
+    for r in staff_rows[1:]:
+        r = int(r)
+        if r - pr > max(18, int(h * 0.015)):
+            raw_groups.append((st, pr))
+            st = r
+        pr = r
+    raw_groups.append((st, pr))
+
+    true_systems = []
+    for g_top, g_bot in raw_groups:
+        if (g_bot - g_top) >= 18:
+            count_rows = np.sum((staff_rows >= g_top) & (staff_rows <= g_bot))
+            if count_rows >= 4:
+                true_systems.append((g_top, g_bot))
+    return true_systems
+
+
 def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
     """
-    1단계: 오선 아래쪽 가사 영역 전체 제거
-    2단계: 오선 위쪽에서 기타코드 글자(A~G, m, b, #, /, 7 등)는 모두 제거하고,
-          가로로 긴 1·2번 볼타(Volta) 괄호 수평선과 1·2 숫자만 보존
-    3단계: 보존된 볼타 괄호의 정확한 (단 번호, 시작 X비율, 끝 X비율) 좌표를 추출
+    1단계: 제목 영역 제거 (첫 번째 오선 상단 여유 위쪽 헤더 전체)
+    2단계: 작사·작곡자 영역 제거 (첫 번째 오선 좌·우 상단 텍스트 전체)
+    3단계: 가사 영역 제거 (각 오선 아래쪽 가사 전체)
+    4단계: 기타코드 제거 (각 오선 위쪽에서 ┌1. / ┌2. 볼타 괄호만 남기고 코드 글자 전부 제거)
     """
     from PIL import Image
     import numpy as np
@@ -744,40 +773,55 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
     h, w = gray.shape
     ink = gray < 185
 
-    row_sums = np.sum(ink, axis=1)
-    staff_rows = np.where(row_sums > w * 0.35)[0]
-    if len(staff_rows) < 5:
+    systems = _detect_true_staves(ink)
+    if not systems:
         return (pil_img, []) if return_voltas else pil_img
 
-    systems = []
-    st = pr = int(staff_rows[0])
-    for r in staff_rows[1:]:
-        r = int(r)
-        if r - pr > max(22, int(h * 0.018)):
-            systems.append((st, pr))
-            st = r
-        pr = r
-    systems.append((st, pr))
-
     cleaned = rgb.copy()
+
+    # [1단계: 제목 제거] & [2단계: 작사·작곡자 제거]
+    first_top, first_bot = systems[0]
+    first_sh = max(20, first_bot - first_top)
+    header_cut_y = max(0, first_top - int(first_sh * 1.75))
+    if header_cut_y > 0:
+        cleaned[0:header_cut_y, :] = 255
+        ink[0:header_cut_y, :] = False
+
     detected_voltas = []
 
     for idx, (s_top, s_bot) in enumerate(systems):
         sh = max(20, s_bot - s_top)
 
-        prev_bot = systems[idx - 1][1] if idx > 0 else 0
+        prev_bot = systems[idx - 1][1] if idx > 0 else header_cut_y
         next_top = systems[idx + 1][0] if idx + 1 < len(systems) else h
 
-        band_top = max(0, (prev_bot + s_top) // 2) if idx > 0 else max(0, s_top - int(sh * 1.8))
+        band_top = max(header_cut_y, (prev_bot + s_top) // 2) if idx > 0 else header_cut_y
         band_bot = min(h, (s_bot + next_top) // 2) if idx + 1 < len(systems) else min(h, s_bot + int(sh * 1.8))
 
-        # [1단계: 가사 제거] 오선 아래쪽 가사 텍스트 전부 제거
+        # 해당 단의 내부 세로줄(barline) 위치 검출
+        col_ink = np.sum(ink[s_top:s_bot + 1, :], axis=0)
+        bar_cols = np.where(col_ink >= sh * 0.85)[0]
+        bar_xs = []
+        if len(bar_cols) > 0:
+            bs = bp = int(bar_cols[0])
+            for bx in bar_cols[1:]:
+                bx = int(bx)
+                if bx - bp > 10:
+                    bar_xs.append((bs + bp) // 2)
+                    bs = bx
+                bp = bx
+            bar_xs.append((bs + bp) // 2)
+        internal_bars = [bx for bx in bar_xs if bx > w * 0.12]
+        measures_in_sys = max(1, len(internal_bars))
+
+        # [3단계: 가사 제거] 오선 아래쪽 가사 전체 제거
         lyric_start_y = min(band_bot, s_bot + int(sh * 0.62))
         if lyric_start_y < band_bot:
             cleaned[lyric_start_y:band_bot, :] = 255
+            ink[lyric_start_y:band_bot, :] = False
 
-        # [2단계: 기타코드 제거 & 볼타 괄호 보존]
-        chord_bot_y = max(band_top, s_top - int(sh * 0.45))
+        # [4단계: 기타코드 제거 & 1·2번 볼타(┌──) 괄호 보존]
+        chord_bot_y = max(band_top, s_top - int(sh * 0.48))
         if band_top < chord_bot_y:
             zone = ink[band_top:chord_bot_y, :]
             zh, zw = zone.shape
@@ -808,38 +852,51 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 
                 comp_w = max_x - min_x + 1
                 comp_h = max_y - min_y + 1
-                # 볼타(1·2번) 괄호는 가로폭이 오선 높이의 1.25배 이상인 수평 직선
-                if comp_w >= int(sh * 1.25) and comp_h <= int(sh * 0.75):
-                    for py, px in comp:
-                        keep_zone[py, px] = True
-                    # 괄호 왼쪽 시작 안쪽의 '1.' / '2.' 숫자 보존
-                    num_x1 = max(0, min_x)
-                    num_x2 = min(zw, min_x + int(sh * 0.85))
-                    num_y1 = max(0, min_y)
-                    num_y2 = min(zh, min_y + int(sh * 0.75))
-                    keep_zone[num_y1:num_y2, num_x1:num_x2] = True
 
-                    detected_voltas.append({
-                        "sys_idx": idx,
-                        "num_systems": len(systems),
-                        "x_start_ratio": min_x / float(w),
-                        "x_end_ratio": max_x / float(w),
-                    })
+                # 왼쪽 수직 꺾임(┌)이 있는 평평한 수평 볼타 괄호 판별
+                if comp_w >= int(sh * 1.2) and int(sh * 0.18) <= comp_h <= int(sh * 0.75):
+                    left_leg_pixels = sum(1 for py, px in comp if px <= min_x + 4)
+                    top_bar_xs = len(set(px for py, px in comp if py <= min_y + 3))
+                    if left_leg_pixels >= max(4, int(sh * 0.18)) and top_bar_xs >= comp_w * 0.72:
+                        for py, px in comp:
+                            keep_zone[py, px] = True
+                        num_x1 = max(0, min_x)
+                        num_x2 = min(zw, min_x + int(sh * 0.85))
+                        num_y1 = max(0, min_y)
+                        num_y2 = min(zh, min_y + int(sh * 0.75))
+                        keep_zone[num_y1:num_y2, num_x1:num_x2] = True
+
+                        m_start_in_sys = 0
+                        for b_idx, bx in enumerate(internal_bars[:-1]):
+                            if min_x > bx - 15:
+                                m_start_in_sys = b_idx + 1
+                        m_end_in_sys = m_start_in_sys
+                        for b_idx, bx in enumerate(internal_bars):
+                            if max_x > bx - 20:
+                                m_end_in_sys = max(m_start_in_sys, b_idx)
+
+                        detected_voltas.append({
+                            "sys_idx": idx,
+                            "measures_in_sys": measures_in_sys,
+                            "m_start_in_sys": m_start_in_sys,
+                            "m_end_in_sys": min(measures_in_sys - 1, m_end_in_sys),
+                            "x_start": min_x,
+                        })
 
             sub_clean = cleaned[band_top:chord_bot_y, :]
             sub_clean[~keep_zone] = 255
             cleaned[band_top:chord_bot_y, :] = sub_clean
 
-    # X좌표 순으로 정렬
-    detected_voltas.sort(key=lambda v: (v["sys_idx"], v["x_start_ratio"]))
+    detected_voltas.sort(key=lambda v: (v["sys_idx"], v["x_start"]))
     out_img = Image.fromarray(cleaned)
     return (out_img, detected_voltas) if return_voltas else out_img
 
 
 def apply_detected_voltas(scan_img_path: str, score_obj: stream.Score) -> stream.Score:
-    """가사·기타코드 제거 후 추출된 볼타 괄호 좌표에만 정확히 1·2번 RepeatBracket을 삽입합니다."""
+    """검출된 1·2번 볼타 괄호를 각 단의 정확한 마디에 삽입하고 1번은 닫힘(stop), 2번은 열림(discontinue)으로 설정합니다."""
     try:
         from PIL import Image
+        import numpy as np
         im = Image.open(scan_img_path).convert("RGB")
         _, voltas = clean_lyrics_and_chords(im, return_voltas=True)
         if not voltas:
@@ -852,28 +909,40 @@ def apply_detected_voltas(scan_img_path: str, score_obj: stream.Score) -> stream
         if not measures:
             return score_obj
 
-        num_sys = max(1, voltas[0]["num_systems"])
-        m_per_sys = max(1.0, len(measures) / float(num_sys))
+        gray = np.array(im.convert("L"))
+        ink = gray < 185
+        w = gray.shape[1]
+        systems = _detect_true_staves(ink)
+        sys_offsets = []
+        cum = 0
+        for s_top, s_bot in systems:
+            sh = max(20, s_bot - s_top)
+            col_ink = np.sum(ink[s_top:s_bot + 1, :], axis=0)
+            bar_cols = np.where(col_ink >= sh * 0.85)[0]
+            bar_xs = []
+            if len(bar_cols) > 0:
+                bs = bp = int(bar_cols[0])
+                for bx in bar_cols[1:]:
+                    bx = int(bx)
+                    if bx - bp > 10:
+                        bar_xs.append((bs + bp) // 2)
+                        bs = bx
+                    bp = bx
+                bar_xs.append((bs + bp) // 2)
+            internal_bars = [bx for bx in bar_xs if bx > w * 0.12]
+            sys_offsets.append(cum)
+            cum += max(1, len(internal_bars))
 
         for v_idx, v in enumerate(voltas[:2], start=1):
             s_idx = v["sys_idx"]
-            # 해당 단(System)의 시작 마디와 끝 마디 범위 계산
-            sys_m_start = int(round(s_idx * m_per_sys))
-            sys_m_end = min(len(measures), int(round((s_idx + 1) * m_per_sys)))
-            if sys_m_start >= len(measures):
-                continue
-
-            sys_measures = measures[sys_m_start:max(sys_m_start + 1, sys_m_end)]
-            n_sm = len(sys_measures)
-            # 단 내 X비율(0.15~0.95)을 마디 인덱스로 매핑 (왼쪽 음자리표 여백 ~0.13 보정)
-            norm_start = max(0.0, (v["x_start_ratio"] - 0.12) / 0.85)
-            norm_end = min(1.0, (v["x_end_ratio"] - 0.12) / 0.85)
-
-            m_i1 = min(n_sm - 1, max(0, int(norm_start * n_sm)))
-            m_i2 = min(n_sm - 1, max(m_i1, int(np.ceil(norm_end * n_sm)) - 1)) if 'np' in globals() else m_i1
-            target_measures = sys_measures[m_i1:m_i2 + 1]
+            base_offset = sys_offsets[s_idx] if s_idx < len(sys_offsets) else int(s_idx * 4)
+            m1 = min(len(measures) - 1, base_offset + v["m_start_in_sys"])
+            m2 = min(len(measures) - 1, max(m1, base_offset + v["m_end_in_sys"]))
+            target_measures = measures[m1:m2 + 1]
             if target_measures:
-                parts[0].insert(0, spanner.RepeatBracket(target_measures, number=str(v_idx)))
+                rb = spanner.RepeatBracket(target_measures, number=str(v_idx))
+                rb.overrideDisplay = "stop" if v_idx == 1 else "discontinue"
+                parts[0].insert(0, rb)
     except Exception:
         pass
     return score_obj
