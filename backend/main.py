@@ -895,7 +895,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 
 
 def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
-    """기존 <barline>과 병합해 <ending type="start">와 <ending type="stop|discontinue">를 삽입합니다."""
+    """볼타 괄호(1·2번)는 항상 시작 마디 1마디 길이로 열고 그 마디 끝에서 즉시 닫습니다."""
     if not scan_img_path:
         return xml_str
     try:
@@ -916,35 +916,33 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
                     measures_by_num[int(num_str)] = m
 
         for v_idx, v in enumerate(voltas[:2], start=1):
-            m_start = v["m_start"]
-            m_end = max(m_start, v["m_end"])
+            m_num = v["m_start"]
             end_type = "stop" if v_idx == 1 else "discontinue"
 
-            start_m = measures_by_num.get(m_start)
-            end_m = measures_by_num.get(m_end)
-            if start_m is None or end_m is None:
+            target_m = measures_by_num.get(m_num)
+            if target_m is None:
                 continue
 
-            # 시작 마디 왼쪽 barline 찾기 또는 생성
+            # 1) 마디 맨 앞(location="left")에서 볼타 시작
             left_bl = None
-            for child in list(start_m):
-                if child.tag.split("}")[-1] == "barline" and (child.get("location") in (None, "left")):
+            for child in list(target_m):
+                if child.tag.split("}")[-1] == "barline" and child.get("location") == "left":
                     left_bl = child
                     break
             if left_bl is None:
                 left_bl = ET.Element("barline", {"location": "left"})
-                start_m.insert(0, left_bl)
+                target_m.insert(0, left_bl)
             left_bl.append(ET.Element("ending", {"number": str(v_idx), "type": "start"}))
 
-            # 끝 마디 오른쪽 barline 찾기 (기존 도돌이표 barline 재사용) 또는 생성
+            # 2) 같은 마디 맨 끝(location="right")에서 볼타 즉시 종료 (1마디 길이 고정)
             right_bl = None
-            for child in list(end_m):
+            for child in list(target_m):
                 if child.tag.split("}")[-1] == "barline" and child.get("location") == "right":
                     right_bl = child
                     break
             if right_bl is None:
                 right_bl = ET.Element("barline", {"location": "right"})
-                end_m.append(right_bl)
+                target_m.append(right_bl)
             right_bl.append(ET.Element("ending", {"number": str(v_idx), "type": end_type}))
 
         return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
