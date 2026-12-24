@@ -729,47 +729,62 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
 
 
+def enhance_score_image(img):
+    """작은 악보 이미지를 초고해상도(가로 2600px 이상)로 확대하고 선명화하여 도돌이표·점음표 인식을 극대화합니다."""
+    import cv2
+    import numpy as np
+
+    h, w = img.shape[:2]
+    target_w = 2600
+    if w < target_w:
+        scale = target_w / float(w)
+        img = cv2.resize(img, (target_w, int(h * scale)), interpolation=cv2.INTER_LANCZOS4)
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    # 언샤프 마스크로 흐릿한 도돌이 점(:)과 16분음표 꼬리 선명화
+    blur = cv2.GaussianBlur(gray, (0, 0), 2.0)
+    sharp = cv2.addWeighted(gray, 1.6, blur, -0.6, 0)
+    # 배경 노이즈 제거 및 선명한 흑백 대비 복원
+    _, clean = cv2.threshold(sharp, 210, 255, cv2.THRESH_TRUNC)
+    clean = cv2.normalize(clean, None, 0, 255, cv2.NORM_MINMAX)
+    return cv2.cvtColor(clean, cv2.COLOR_GRAY2BGR)
+
+
 def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
-    """긴 악보 이미지를 오선(5줄) 위치 기준으로 2단씩 고해상도 분할합니다."""
-    try:
-        import cv2
-        import numpy as np
-    except ImportError:
-        return [img_path]
+    """긴 악보를 오선(5줄) 기준으로 2단씩 분할하고 각 조각을 초고해상도로 선명화합니다."""
+    import cv2
+    import numpy as np
 
     img = cv2.imread(img_path)
     if img is None:
         return [img_path]
 
     h, w = img.shape[:2]
-    # 세로가 가로보다 충분히 길지 않으면(1~2단 악보) 분할하지 않음
-    if h < w * 1.15:
-        return [img_path]
-
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    # 어두운 픽셀(오선 및 음표) 이진화
     _, binary = cv2.threshold(gray, 190, 255, cv2.THRESH_BINARY_INV)
     row_sums = np.sum(binary > 0, axis=1)
 
-    # 가로 폭의 35% 이상 채워진 행을 오선 후보로 검출
     staff_rows = np.where(row_sums > w * 0.35)[0]
-    if len(staff_rows) < 5:
-        return [img_path]
+    if len(staff_rows) < 5 or h < w * 1.15:
+        enhanced = enhance_score_image(img)
+        out_p = os.path.join(work_dir, "chunk_00.png")
+        cv2.imwrite(out_p, enhanced)
+        return [out_p]
 
-    # 인접한 오선 행들을 하나의 단(System) 범위로 그룹화 (오선 간격 고려 gap=45px)
     systems = []
-    start = staff_rows[0]
-    prev = staff_rows[0]
+    start_r = prev_r = staff_rows[0]
     for r in staff_rows[1:]:
-        if r - prev > 45:
-            systems.append((start, prev))
-            start = r
-        prev = r
-    systems.append((start, prev))
+        if r - prev_r > max(30, int(h * 0.025)):
+            systems.append((start_r, prev_r))
+            start_r = r
+        prev_r = r
+    systems.append((start_r, prev_r))
 
-    # 3단 이상일 때만 2단씩 묶어서 분할
     if len(systems) <= 2:
-        return [img_path]
+        enhanced = enhance_score_image(img)
+        out_p = os.path.join(work_dir, "chunk_00.png")
+        cv2.imwrite(out_p, enhanced)
+        return [out_p]
 
     chunks = []
     for idx in range(0, len(systems), 2):
@@ -777,48 +792,10 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
         top_sys = group[0][0]
         bot_sys = group[-1][1]
 
-        # 위쪽 단과의 중간 지점 또는 여유 마진 계산
-        if idx == 0:
-            y1 = max(0, top_sys - 70)
-        else:
-            prev_bot = systems[idx - 1][1]
-            y1 = max(0, (prev_bot + top_sys) // 2)
+        y1 = max(0, top_sys - 95) if idx == 0 else max(0, (systems[idx - 1][1] + top_sys) // 2)
+        y2 = min(h, bot_sys + 110) if idx + 2 >= len(systems) else min(h, (bot_sys + systems[idx + 2][0]) // 2)
 
-        if idx + 2 >= len(systems):
-            y2 = min(h, bot_sys + 90)
-        else:
-            next_top = systems[idx + 2][0]
-            y2 = min(h, (bot_sys + next_top) // 2)
-
-        crop = img[y1:y2, :]
-        # 작은 악보도 오선 간격이 뭉개지지 않도록 가로 1800px 미만이면 선명하게 확대
-        ch, cw = crop.shape[:2]
-        if cw < 1800:
-            scale = 1800.0 / cw
-            crop = cv2.resize(crop, (1800, int(ch * scale)), interpolation=cv2.INTER_CUBIC)
-
-        # 각 단(System)의 오선 5줄 위아래 여백만 남기고 코드/가사 영역 마스킹
-        c_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        _, c_bin = cv2.threshold(c_gray, 190, 255, cv2.THRESH_BINARY_INV)
-        c_sums = np.sum(c_bin > 0, axis=1)
-        s_rows = np.where(c_sums > cw * 0.35)[0]
-        if len(s_rows) >= 5:
-            # 조각 내 오선 범위 탐지
-            sub_sys = []
-            st = pr = s_rows[0]
-            for r in s_rows[1:]:
-                if r - pr > 45:
-                    sub_sys.append((st, pr))
-                    st = r
-                pr = r
-            sub_sys.append((st, pr))
-            keep_mask = np.zeros(ch, dtype=bool)
-            for s_top, s_bot in sub_sys:
-                staff_h = max(25, s_bot - s_top)
-                margin = int(staff_h * 0.85)
-                keep_mask[max(0, s_top - margin):min(ch, s_bot + margin)] = True
-            crop[~keep_mask] = 255
-
+        crop = enhance_score_image(img[y1:y2, :])
         chunk_path = os.path.join(work_dir, f"chunk_{idx // 2:02d}.png")
         cv2.imwrite(chunk_path, crop)
         chunks.append(chunk_path)
@@ -826,62 +803,58 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
     return chunks if chunks else [img_path]
 
 
-def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
-    """분할 인식된 여러 개의 MusicXML 문자열을 하나의 악보로 병합합니다."""
-    if len(xml_list) == 1:
-        return xml_list[0]
-
-    from music21 import converter, stream
-    merged_score = stream.Score()
-    merged_part = stream.Part()
-
-    for idx, xml_str in enumerate(xml_list):
-        tmp_xml = os.path.join(work_dir, f"part_{idx:02d}.musicxml")
-        with open(tmp_xml, "w", encoding="utf-8") as f:
-            f.write(xml_str)
-        parsed = converter.parse(tmp_xml)
-        src_part = parsed.parts[0] if parsed.parts else parsed
-        for el in src_part.getElementsByClass("Measure"):
-            merged_part.append(el)
-
-    merged_score.append(merged_part)
-    out_xml = os.path.join(work_dir, "merged_full.musicxml")
-    merged_score.write("musicxml", fp=out_xml)
-    import xml.etree.ElementTree as ET
-    tree = ET.parse(out_xml)
-    root = tree.getroot()
-    for elem in root.iter():
-        for child in list(elem):
-            tag = child.tag.split("}")[-1]
-            if tag == "clef-octave-change":
-                elem.remove(child)
-            elif tag == "barline":
-                # 1·2번 볼타 괄호(ending) 오인식 제거
-                for sub in list(child):
-                    if sub.tag.split("}")[-1] == "ending":
-                        child.remove(sub)
-    return sanitize_omr_xml('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode"))
-
-
 def sanitize_omr_xml(xml_str: str) -> str:
+    """homr 원본 MusicXML 구조를 보존하면서 오인식된 8vb 태그만 제거합니다."""
     import xml.etree.ElementTree as ET
     root = ET.fromstring(xml_str)
     for elem in root.iter():
         for child in list(elem):
-            tag = child.tag.split("}")[-1]
-            if tag == "clef-octave-change":
+            if child.tag.split("}")[-1] == "clef-octave-change":
                 elem.remove(child)
-            elif tag == "barline":
-                # 1·2번 볼타 괄호(ending) 및 오인식 도돌이표(repeat) 제거
-                for sub in list(child):
-                    sub_tag = sub.tag.split("}")[-1]
-                    if sub_tag in ("ending", "repeat"):
-                        child.remove(sub)
-                # 겹세로줄 등 비정상 bar-style을 일반 세로줄로 정리
-                for sub in list(child):
-                    if sub.tag.split("}")[-1] == "bar-style" and sub.text in ("light-heavy", "heavy-light"):
-                        sub.text = "regular"
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
+
+
+def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
+    """music21 재변형 없이 homr이 생성한 원본 <measure>들을 XML 트리 수준에서 직접 이어 붙입니다."""
+    if len(xml_list) == 1:
+        return sanitize_omr_xml(xml_list[0])
+
+    import xml.etree.ElementTree as ET
+    base_root = ET.fromstring(xml_list[0])
+    base_part = None
+    for el in base_root.iter():
+        if el.tag.split("}")[-1] == "part":
+            base_part = el
+            break
+
+    if base_part is None:
+        return sanitize_omr_xml(xml_list[0])
+
+    measure_num = len([m for m in base_part if m.tag.split("}")[-1] == "measure"])
+
+    for xml_str in xml_list[1:]:
+        sub_root = ET.fromstring(xml_str)
+        sub_part = None
+        for el in sub_root.iter():
+            if el.tag.split("}")[-1] == "part":
+                sub_part = el
+                break
+        if sub_part is None:
+            continue
+        for m in list(sub_part):
+            if m.tag.split("}")[-1] == "measure":
+                measure_num += 1
+                m.set("number", str(measure_num))
+                # 두 번째 조각 이후 중복되는 첫 마디 박자표/조표(attributes) 정리
+                for attr in list(m):
+                    if attr.tag.split("}")[-1] == "attributes":
+                        for sub_a in list(attr):
+                            if sub_a.tag.split("}")[-1] in ("divisions", "key", "time", "clef"):
+                                attr.remove(sub_a)
+                base_part.append(m)
+
+    return sanitize_omr_xml('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(base_root, encoding="unicode"))
+
 
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
     # 원본 전체 이미지가 들어왔을 때만 단 단위 분할 수행 (이미 분할된 chunk는 재분할 방지)
