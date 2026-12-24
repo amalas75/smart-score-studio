@@ -1011,8 +1011,9 @@ async def upload_score(file: UploadFile = File(...)):
             s = wrapper
 
         s = normalize_score_measures(s)
-        if scan_img_path:
-            s = detect_and_inject_repeats(scan_img_path, s)
+        # 오인식(코드/크레센도/가사를 도돌이표 및 1·2번 괄호로 판별) 방지를 위해 수동 주입 비활성화
+        # if scan_img_path:
+        #     s = detect_and_inject_repeats(scan_img_path, s)
 
         if not s.metadata:
             s.metadata = metadata.Metadata()
