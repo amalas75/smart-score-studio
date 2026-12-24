@@ -856,9 +856,10 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                 if comp_w >= int(sh * 0.75) and 3 <= comp_h <= int(sh * 0.80):
                     top_bar_xs = len(set(px for py, px in comp if py <= min_y + 2))
                     # 16분음표 이중 빔(♬)은 괄호와 달리 가로선 바로 아래에도 또 다른 긴 가로선이 겹쳐 있음
-                    second_bar_xs = len(set(px for py, px in comp if min_y + 3 <= py <= min_y + 6))
+                    # 16분음표 이중빔은 덩어리 전체 잉크 밀도가 매우 높고(55% 초과), 볼타 괄호(┌──)는 선이 얇아 잉크 밀도가 낮음(45% 미만)
+                    ink_density = len(comp) / float(max(1, comp_w * comp_h))
                     right_leg_pixels = sum(1 for py, px in comp if px >= max_x - 3 and py > min_y + 2)
-                    if top_bar_xs >= comp_w * 0.65 and second_bar_xs < comp_w * 0.45 and right_leg_pixels <= 3:
+                    if top_bar_xs >= comp_w * 0.65 and ink_density < 0.48 and right_leg_pixels <= 3:
                         for py, px in comp:
                             keep_zone[py, px] = True
                         num_x1 = max(0, min_x)
@@ -905,6 +906,21 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
 
         im = Image.open(scan_img_path).convert("RGB")
         _, voltas = clean_lyrics_and_chords(im, return_voltas=True)
+        if not voltas:
+            return xml_str
+
+        # 도돌이표(backward repeat)가 있는 마디 번호가 존재하면, 볼타는 그 주변(+-6마디 이내)만 유효
+        repeat_m_nums = []
+        for m in root.iter():
+            if m.tag.split("}")[-1] == "measure":
+                for el in m.iter():
+                    if el.tag.split("}")[-1] == "repeat":
+                        ns = m.get("number")
+                        if ns and ns.isdigit():
+                            repeat_m_nums.append(int(ns))
+        if repeat_m_nums:
+            max_rep = max(repeat_m_nums)
+            voltas = [v for v in voltas if v["m_start"] <= max_rep + 5]
         if not voltas:
             return xml_str
 
