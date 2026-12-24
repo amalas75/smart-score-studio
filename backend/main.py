@@ -1,0 +1,1283 @@
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import List
+
+import fitz  # PyMuPDF
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from music21 import (
+    bar,
+    chord,
+    clef,
+    converter,
+    dynamics,
+    harmony,
+    interval,
+    key,
+    metadata,
+    note,
+    pitch,
+    repeat,
+    spanner,
+    stream,
+    tempo,
+    tie,
+)
+from music21.musicxml import m21ToXml
+
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+SOLFEGE_KO = ["도", "도#", "레", "레#", "미", "파", "파#", "솔", "솔#", "라", "라#", "시"]
+
+
+def inject_fixed_line_breaks_xml(xml_str: str, measures_per_line: int = 4, has_anacrusis: bool = False) -> str:
+    xml_str = re.sub(r'(<measure[^>]*?)\s+width="[^"]*"', r"\1", xml_str)
+    xml_str = re.sub(r'(<note[^>]*?)\s+default-x="[^"]*"', r"\1", xml_str)
+    xml_str = re.sub(r"<print\b[^>]*/>", "", xml_str)
+    xml_str = re.sub(r"<print\b[^>]*>[\s\S]*?</print>", "", xml_str)
+    xml_str = re.sub(r"<movement-title>[\s\S]*?</movement-title>", "", xml_str)
+    xml_str = xml_str.replace(">Music21<", "><")
+
+    first_break_idx = (measures_per_line + 1) if has_anacrusis else measures_per_line
+
+    def process_part(part_match):
+        part_xml = part_match.group(0)
+        seq_idx = 0
+
+        def replace_measure(m_match):
+            nonlocal seq_idx
+            full_tag = m_match.group(0)
+            cur = seq_idx
+            seq_idx += 1
+
+            if cur >= first_break_idx and ((cur - first_break_idx) % measures_per_line == 0):
+                return f'{full_tag}\n      <print new-system="yes"/>'
+            return full_tag
+
+        return re.sub(r"<measure\b[^>]*>", replace_measure, part_xml)
+
+    return re.sub(r"<part\b[^>]*>[\s\S]*?</part>", process_part, xml_str)
+
+
+def score_to_xml_string(s: stream.Score, measures_per_line: int = 4) -> str:
+    for sl in list(s.recurse().getElementsByClass("SystemLayout")):
+        if sl.activeSite is not None:
+            sl.activeSite.remove(sl)
+
+    has_anacrusis = False
+    first_part = s.parts[0] if s.parts else s
+    first_m = first_part.recurse().getElementsByClass(stream.Measure).first()
+    if first_m is not None:
+        visible_ql = sum(
+            el.quarterLength
+            for el in first_m.notesAndRests
+            if not getattr(el.style, "hideObjectOnPrint", False)
+        )
+        if 0 < visible_ql < 3.5:
+            has_anacrusis = True
+
+    exporter = m21ToXml.GeneralObjectExporter(s)
+    out_bytes = exporter.parse()
+    xml_str = out_bytes.decode("utf-8")
+
+    return inject_fixed_line_breaks_xml(xml_str, measures_per_line=measures_per_line, has_anacrusis=has_anacrusis)
+
+
+def normalize_score_measures(s: stream.Score) -> stream.Score:
+    ts_list = s.recurse().getElementsByClass("TimeSignature")
+    ts_orig = ts_list[0] if ts_list else None
+    expected_bar_ql = float(ts_orig.barDuration.quarterLength) if ts_orig else 4.0
+
+    parts = list(s.parts) if s.parts else [s]
+    for p in parts:
+        measures = list(p.getElementsByClass(stream.Measure))
+        if not measures:
+            continue
+
+        raw_bars = []
+        for m in measures:
+            clean_items = []
+            for el in m.notesAndRests:
+                ql = round(float(el.quarterLength), 4)
+                if ql <= 0:
+                    continue
+                if isinstance(el, note.Note):
+                    new_el = note.Note(el.pitch, quarterLength=ql)
+                    if el.tie is not None:
+                        new_el.tie = tie.Tie(el.tie.type)
+                    clean_items.append(new_el)
+                elif isinstance(el, chord.Chord):
+                    new_el = chord.Chord(el.pitches, quarterLength=ql)
+                    if el.tie is not None:
+                        new_el.tie = tie.Tie(el.tie.type)
+                    clean_items.append(new_el)
+                elif isinstance(el, note.Rest):
+                    clean_items.append(note.Rest(quarterLength=ql))
+            if clean_items:
+                raw_bars.append((m, clean_items, m))
+
+        merged_bars = []
+        for orig_m, items, end_m in raw_bars:
+            bar_ql = round(sum(x.quarterLength for x in items), 4)
+            if merged_bars:
+                prev_orig_m, prev_items, _ = merged_bars[-1]
+                prev_ql = round(sum(x.quarterLength for x in prev_items), 4)
+                if len(merged_bars) > 1 and prev_ql < expected_bar_ql and round(prev_ql + bar_ql, 4) <= expected_bar_ql:
+                    prev_items.extend(items)
+                    merged_bars[-1] = (prev_orig_m, prev_items, orig_m)
+                    continue
+            merged_bars.append((orig_m, items, end_m))
+
+        old_to_new_measure = {}
+        for m in measures:
+            p.remove(m)
+
+        for idx, (orig_m, items, end_m) in enumerate(merged_bars):
+            clean_m = stream.Measure(number=idx + 1)
+            old_to_new_measure[id(orig_m)] = clean_m
+            old_to_new_measure[id(end_m)] = clean_m
+
+            if idx == 0:
+                for meta_el in orig_m.getElementsByClass(["Clef", "KeySignature", "TimeSignature"]):
+                    clean_m.insert(0, meta_el)
+
+            if orig_m.leftBarline is not None:
+                clean_m.leftBarline = orig_m.leftBarline
+            if end_m.rightBarline is not None:
+                clean_m.rightBarline = end_m.rightBarline
+
+            for expr in orig_m.getElementsByClass([dynamics.Dynamic, repeat.RepeatExpression]):
+                clean_m.insert(expr.offset, expr)
+
+            cur_off = 0.0
+            for item in items:
+                clean_m.insert(cur_off, item)
+                cur_off = round(cur_off + item.quarterLength, 4)
+
+            clean_m.duration.quarterLength = cur_off
+
+            if idx == 0 and 0 < cur_off < expected_bar_ql:
+                clean_m.padAsAnacrusis()
+
+            p.append(clean_m)
+
+        for rb in list(p.getElementsByClass(spanner.RepeatBracket)):
+            new_targets = [
+                old_to_new_measure[id(old_m)]
+                for old_m in rb.getSpannedElements()
+                if id(old_m) in old_to_new_measure
+            ]
+            if new_targets:
+                rb.replaceSpannedElement(rb.getSpannedElements()[0], new_targets[0])
+
+    return s
+
+
+def detect_and_inject_repeats(img_path: str, score_obj: stream.Score) -> stream.Score:
+    try:
+        import numpy as np
+        from PIL import Image
+
+        im = Image.open(img_path).convert("L")
+        arr = np.array(im)
+        ink = (arr < 140).astype(np.uint8)
+        h, w = ink.shape
+
+        parts = list(score_obj.parts)
+        if not parts:
+            return score_obj
+        measures = list(parts[0].getElementsByClass(stream.Measure))
+        if len(measures) < 2:
+            return score_obj
+
+        row_sums = ink.sum(axis=1)
+        staff_rows = np.where(row_sums > w * 0.45)[0]
+        if len(staff_rows) == 0:
+            return score_obj
+
+        systems = []
+        start_y = staff_rows[0]
+        prev_y = staff_rows[0]
+        for y in staff_rows[1:]:
+            if y - prev_y > 35:
+                systems.append((start_y, prev_y))
+                start_y = y
+            prev_y = y
+        systems.append((start_y, prev_y))
+
+        detected_barlines = []
+        for (y_top, y_bot) in systems:
+            staff_h = max(20, y_bot - y_top)
+            dot_y1 = int(y_top + staff_h * 0.37)
+            dot_y2 = int(y_top + staff_h * 0.63)
+
+            col_ink = ink[y_top : y_bot + 1, :].sum(axis=0)
+            bar_cols = np.where(col_ink >= staff_h * 0.85)[0]
+            if len(bar_cols) == 0:
+                continue
+
+            bar_groups = []
+            g_start = bar_cols[0]
+            g_prev = bar_cols[0]
+            for x in bar_cols[1:]:
+                if x - g_prev > 12:
+                    bar_groups.append((g_start, g_prev))
+                    g_start = x
+                g_prev = x
+            bar_groups.append((g_start, g_prev))
+
+            if len(bar_groups) > 1 and bar_groups[0][0] < w * 0.08:
+                bar_groups = bar_groups[1:]
+
+            for (bx1, bx2) in bar_groups:
+                thickness = bx2 - bx1 + 1
+                left_dots = False
+                right_dots = False
+
+                if thickness >= 3:
+                    rx1, rx2 = min(w - 1, bx2 + 3), min(w, bx2 + 18)
+                    if rx2 > rx1:
+                        if ink[dot_y1 - 3 : dot_y1 + 4, rx1:rx2].sum() >= 5 and ink[dot_y2 - 3 : dot_y2 + 4, rx1:rx2].sum() >= 5:
+                            right_dots = True
+
+                    lx1, lx2 = max(0, bx1 - 18), max(0, bx1 - 2)
+                    if lx2 > lx1:
+                        if ink[dot_y1 - 3 : dot_y1 + 4, lx1:lx2].sum() >= 5 and ink[dot_y2 - 3 : dot_y2 + 4, lx1:lx2].sum() >= 5:
+                            left_dots = True
+
+                vy1 = max(0, y_top - 48)
+                vy2 = max(1, y_top - 10)
+                vx1 = min(w - 1, bx2 + 2)
+                vx2 = min(w, bx2 + 95)
+                has_volta = False
+                if vx2 > vx1 and vy2 > vy1:
+                    band = ink[vy1:vy2, vx1:vx2]
+                    if (band.sum(axis=1).max() if band.size > 0 else 0) >= 45:
+                        has_volta = True
+
+                detected_barlines.append({
+                    "left_dots": left_dots,
+                    "right_dots": right_dots,
+                    "has_volta": has_volta,
+                })
+
+        volta_count = 0
+        volta_1_measures = []
+        volta_2_measures = []
+
+        for idx, b_info in enumerate(detected_barlines):
+            left_m_idx = min(idx, len(measures) - 1)
+            right_m_idx = min(idx + 1, len(measures) - 1)
+
+            if b_info["right_dots"]:
+                measures[right_m_idx].leftBarline = bar.Repeat(direction="start")
+            if b_info["left_dots"]:
+                measures[left_m_idx].rightBarline = bar.Repeat(direction="end")
+            if b_info["has_volta"]:
+                volta_count += 1
+                if volta_count == 1:
+                    volta_1_measures.append(measures[right_m_idx])
+                elif volta_count == 2:
+                    volta_2_measures.append(measures[right_m_idx])
+
+        if volta_1_measures:
+            parts[0].insert(0, spanner.RepeatBracket(volta_1_measures, number="1"))
+        if volta_2_measures:
+            parts[0].insert(0, spanner.RepeatBracket(volta_2_measures, number="2"))
+    except Exception:
+        pass
+
+    return score_obj
+
+
+def find_closest_pitch(pitch_name: str, min_midi: int, max_midi: int, target_midi: int) -> pitch.Pitch:
+    candidates = []
+    for octv in range(1, 8):
+        p = pitch.Pitch(f"{pitch_name}{octv}")
+        if min_midi <= p.midi <= max_midi:
+            candidates.append(p)
+    if not candidates:
+        for octv in range(1, 8):
+            p = pitch.Pitch(f"{pitch_name}{octv}")
+            if abs(p.midi - target_midi) <= 18:
+                candidates.append(p)
+    if not candidates:
+        return pitch.Pitch(midi=max(min_midi, min(max_midi, target_midi)))
+    return min(candidates, key=lambda x: abs(x.midi - target_midi))
+
+
+def extract_melody_from_element(el):
+    if isinstance(el, note.Note):
+        return el
+    if isinstance(el, chord.Chord) and el.pitches:
+        top_pitch = el.sortAscending().pitches[-1]
+        n = note.Note(top_pitch, quarterLength=el.quarterLength)
+        if el.tie is not None:
+            n.tie = tie.Tie(el.tie.type)
+        return n
+    return None
+
+
+def suggest_measure_chords(s: stream.Score, analyzed_key: key.Key) -> List[str]:
+    measures = list(s.recurse().getElementsByClass(stream.Measure))
+    if not measures:
+        return ["C"]
+
+    seen_nums = set()
+    unique_measures = []
+    for m in measures:
+        if m.number not in seen_nums:
+            seen_nums.add(m.number)
+            unique_measures.append(m)
+
+    # 다이아토닉 1~6도 코드 후보 생성
+    deg_chords = {}
+    deg_triads = {}
+    for deg in (1, 2, 3, 4, 5, 6):
+        r = analyzed_key.pitchFromDegree(deg)
+        t = analyzed_key.pitchFromDegree(((deg + 1) % 7) + 1)
+        f = analyzed_key.pitchFromDegree(((deg + 3) % 7) + 1)
+        deg_triads[deg] = {r.name, t.name, f.name}
+        iv_third = interval.Interval(r, t).semitones % 12
+        suffix = "m" if iv_third == 3 else ("dim" if iv_third == 6 else "")
+        deg_chords[deg] = f"{r.name}{suffix}".replace("-", "b")
+
+    result = []
+    total = len(unique_measures)
+    prev_deg = 1
+
+    for idx, m in enumerate(unique_measures):
+        if idx == total - 1:
+            result.append(deg_chords[1])
+            continue
+
+        deg_weights = {d: 0.0 for d in (1, 2, 3, 4, 5, 6)}
+        beat_pos = 0.0
+        for el in m.recurse().notesAndRests:
+            m_note = extract_melody_from_element(el)
+            w = float(el.quarterLength)
+            if m_note is not None:
+                is_strong = (round(beat_pos % 1.5, 2) == 0.0) or (round(beat_pos % 1.0, 2) == 0.0)
+                accent = 1.6 if is_strong else 0.8
+                p_name = m_note.pitch.name
+                for d in (1, 2, 3, 4, 5, 6):
+                    if p_name in deg_triads[d]:
+                        deg_weights[d] += w * accent
+                        # 근음/3음 일치 시 가산점
+                        if p_name == analyzed_key.pitchFromDegree(d).name:
+                            deg_weights[d] += w * 0.4
+            beat_pos += w
+
+        # 종지 직전 마디는 V(5도) 또는 IV(4도) 유도
+        if idx == total - 2:
+            deg_weights[5] += 2.5
+            deg_weights[4] += 1.0
+
+        # 동일 코드 연속 반복 약간 감점하여 자연스러운 진행 유도
+        if idx > 0:
+            deg_weights[prev_deg] *= 0.82
+
+        best_deg = max((1, 2, 3, 4, 5, 6), key=lambda d: deg_weights[d])
+        if deg_weights[best_deg] <= 0:
+            best_deg = 1
+        prev_deg = best_deg
+        result.append(deg_chords[best_deg])
+
+    return result
+
+
+def build_piano_accompaniment_parts(
+    ref_measures: List[stream.Measure],
+    final_chords: List[str],
+    analyzed_key: key.Key,
+    current_sharps: int,
+    ts_orig,
+    style: str,
+):
+    piano_rh = stream.Part(id="Piano_RH")
+    piano_lh = stream.Part(id="Piano_LH")
+    piano_rh.partName = "Piano (RH)"
+    piano_lh.partName = "Piano (LH)"
+
+    total_m = len(ref_measures)
+    default_root = analyzed_key.pitchFromDegree(1).name
+    default_third = analyzed_key.pitchFromDegree(3).name
+    default_fifth = analyzed_key.pitchFromDegree(5).name
+
+    for idx, ref_m in enumerate(ref_measures):
+        m_num = idx + 1
+        m_rh = stream.Measure(number=m_num)
+        m_lh = stream.Measure(number=m_num)
+
+        if idx == 0:
+            m_rh.insert(0, clef.TrebleClef())
+            m_lh.insert(0, clef.BassClef())
+            for pm in (m_rh, m_lh):
+                pm.append(key.KeySignature(current_sharps))
+                if ts_orig:
+                    pm.append(ts_orig)
+
+        bar_len = sum(el.quarterLength for el in ref_m.notesAndRests)
+        if bar_len <= 0:
+            bar_len = ts_orig.barDuration.quarterLength if ts_orig else 4.0
+
+        c_str = final_chords[idx] if idx < len(final_chords) and final_chords[idx] else ""
+        triad = []
+        if c_str:
+            try:
+                cs = harmony.ChordSymbol(c_str.replace("b", "-"))
+                if cs.pitches:
+                    triad = [p.name for p in cs.pitches[:3]]
+            except Exception:
+                triad = []
+        if len(triad) < 3:
+            triad = [default_root, default_third, default_fifth]
+
+        root_n, third_n, fifth_n = triad[0], triad[1], triad[2]
+
+        lh_root = find_closest_pitch(root_n, 36, 48, 42)
+        lh_fifth = find_closest_pitch(fifth_n, lh_root.midi + 5, 55, lh_root.midi + 7)
+        lh_oct = pitch.Pitch(midi=min(60, lh_root.midi + 12))
+
+        rh_root = find_closest_pitch(root_n, 58, 69, 62)
+        rh_third = find_closest_pitch(third_n, 60, 72, 65)
+        rh_fifth = find_closest_pitch(fifth_n, 62, 74, 68)
+
+        is_last = idx == total_m - 1
+
+        if is_last or bar_len <= 1.5:
+            m_rh.append(chord.Chord([rh_root, rh_third, rh_fifth], quarterLength=bar_len))
+            m_lh.append(note.Note(lh_root, quarterLength=bar_len))
+        elif style == "arpeggio":
+            step = 0.5
+            num_steps = max(1, int(round(bar_len / step)))
+            arp_pattern = [rh_root, rh_fifth, rh_third, rh_fifth, rh_root, rh_fifth, rh_third, rh_fifth]
+            for s_i in range(num_steps):
+                p_pick = arp_pattern[s_i % len(arp_pattern)]
+                m_rh.append(note.Note(p_pick, quarterLength=step))
+
+            if bar_len >= 4.0:
+                m_lh.append(note.Note(lh_root, quarterLength=2.0))
+                m_lh.append(note.Note(lh_fifth, quarterLength=1.0))
+                m_lh.append(note.Note(lh_oct, quarterLength=bar_len - 3.0))
+            elif bar_len >= 3.0:
+                m_lh.append(note.Note(lh_root, quarterLength=1.0))
+                m_lh.append(note.Note(lh_fifth, quarterLength=1.0))
+                m_lh.append(note.Note(lh_oct, quarterLength=bar_len - 2.0))
+            else:
+                m_lh.append(note.Note(lh_root, quarterLength=bar_len))
+        else:
+            beats = max(1, int(round(bar_len)))
+            rem = bar_len
+            for b_i in range(beats):
+                dur = 1.0 if rem >= 1.0 else rem
+                if dur <= 0:
+                    break
+                m_rh.append(chord.Chord([rh_root, rh_third, rh_fifth], quarterLength=dur))
+                rem -= dur
+
+            if bar_len >= 4.0:
+                m_lh.append(note.Note(lh_root, quarterLength=2.0))
+                m_lh.append(note.Note(lh_fifth, quarterLength=bar_len - 2.0))
+            elif bar_len >= 3.0:
+                m_lh.append(note.Note(lh_root, quarterLength=1.0))
+                m_lh.append(note.Note(lh_fifth, quarterLength=bar_len - 1.0))
+            else:
+                m_lh.append(note.Note(lh_root, quarterLength=bar_len))
+
+        if idx == 0 and bar_len < (ts_orig.barDuration.quarterLength if ts_orig else 4.0):
+            m_rh.padAsAnacrusis()
+            m_lh.padAsAnacrusis()
+
+        piano_rh.append(m_rh)
+        piano_lh.append(m_lh)
+
+    for p in (piano_rh, piano_lh):
+        for n in p.recurse().notes:
+            if isinstance(n, note.Note) and n.pitch.accidental is not None:
+                n.pitch.accidental.displayStatus = None
+            elif isinstance(n, chord.Chord):
+                for p_item in n.pitches:
+                    if p_item.accidental is not None:
+                        p_item.accidental.displayStatus = None
+        p.makeAccidentals(inPlace=True)
+
+    return piano_rh, piano_lh
+
+
+def review_and_refine_satb(
+    soprano: stream.Part,
+    alto: stream.Part,
+    tenor: stream.Part,
+    bass: stream.Part,
+    note_triads: List[List[str]],
+    analyzed_key: key.Key,
+    sop_avg_midi: float,
+):
+    s_notes = [n for n in soprano.recurse().notesAndRests if isinstance(n, note.Note)]
+    a_notes = [n for n in alto.recurse().notesAndRests if isinstance(n, note.Note)]
+    t_notes = [n for n in tenor.recurse().notesAndRests if isinstance(n, note.Note)]
+    b_notes = [n for n in bass.recurse().notesAndRests if isinstance(n, note.Note)]
+
+    count = min(len(s_notes), len(a_notes), len(t_notes), len(b_notes), len(note_triads))
+    if count == 0:
+        return
+
+    diatonic_names = {p.name for p in analyzed_key.getPitches()}
+
+    is_low_sop = sop_avg_midi < 67
+    a_min, a_max = (45, 67) if is_low_sop else (50, 74)
+    t_min, t_max = (40, 58) if is_low_sop else (46, 63)
+    b_min, b_max = (34, 52) if is_low_sop else (40, 58)
+
+    def pick_clean_chord_tone(
+        allowed_names: List[str],
+        target_midi: int,
+        min_m: int,
+        max_m: int,
+        avoid_midis: List[int],
+        prefer_name: str = "",
+    ) -> pitch.Pitch:
+        clean_names = [nm for nm in allowed_names if nm in diatonic_names] or allowed_names
+        best_p = None
+        best_score = 99999
+        for name in clean_names:
+            for octv in range(2, 6):
+                cand = pitch.Pitch(f"{name}{octv}")
+                if not (min_m <= cand.midi <= max_m):
+                    continue
+                penalty = 0
+                for av in avoid_midis:
+                    diff = abs(cand.midi - av)
+                    if diff in (0, 1, 2, 6):
+                        penalty += 80
+                bonus = -15 if (prefer_name and name == prefer_name) else 0
+                score = abs(cand.midi - target_midi) + penalty + bonus
+                if score < best_score:
+                    best_score = score
+                    best_p = cand
+        if best_p is not None:
+            return best_p
+        return find_closest_pitch(clean_names[0], min_m, max_m, target_midi)
+
+    for i in range(count):
+        sn = s_notes[i]
+        an = a_notes[i]
+        tn = t_notes[i]
+        bn = b_notes[i]
+        triad = note_triads[i]
+        root_name, third_name, fifth_name = triad[0], triad[1], triad[2]
+
+        if i > 0 and sn.tie is not None and sn.tie.type in ("continue", "stop"):
+            an.pitch = pitch.Pitch(midi=a_notes[i - 1].pitch.midi)
+            tn.pitch = pitch.Pitch(midi=t_notes[i - 1].pitch.midi)
+            bn.pitch = pitch.Pitch(midi=b_notes[i - 1].pitch.midi)
+            continue
+
+        s_m = sn.pitch.midi
+
+        alto_invalid = (
+            an.pitch.name not in diatonic_names
+            or an.pitch.midi >= s_m - 2
+            or an.pitch.midi < s_m - 11
+            or abs(s_m - an.pitch.midi) in (1, 2, 6)
+        )
+        if alto_invalid:
+            target_a = a_notes[i - 1].pitch.midi if i > 0 else (s_m - 5)
+            prefer_a = third_name if sn.pitch.name != third_name else fifth_name
+            an.pitch = pick_clean_chord_tone(triad, target_a, a_min, min(a_max, s_m - 3), [s_m], prefer_a)
+
+        tenor_invalid = (
+            tn.pitch.name not in diatonic_names
+            or tn.pitch.midi >= an.pitch.midi - 2
+            or tn.pitch.midi < an.pitch.midi - 12
+            or abs(an.pitch.midi - tn.pitch.midi) in (1, 2, 6)
+        )
+        if tenor_invalid:
+            target_t = t_notes[i - 1].pitch.midi if i > 0 else (an.pitch.midi - 5)
+            tn.pitch = pick_clean_chord_tone(
+                triad, target_t, t_min, min(t_max, an.pitch.midi - 3), [s_m, an.pitch.midi]
+            )
+
+        bass_invalid = (
+            bn.pitch.name not in diatonic_names
+            or bn.pitch.midi >= tn.pitch.midi - 3
+            or abs(tn.pitch.midi - bn.pitch.midi) in (1, 2, 6)
+        )
+        if bass_invalid:
+            target_b = b_notes[i - 1].pitch.midi if i > 0 else (tn.pitch.midi - 7)
+            bn.pitch = pick_clean_chord_tone(
+                [root_name], target_b, b_min, min(b_max, tn.pitch.midi - 4), [tn.pitch.midi]
+            )
+
+        present_names = {sn.pitch.name, an.pitch.name, tn.pitch.name, bn.pitch.name}
+        if third_name not in present_names and third_name in diatonic_names:
+            if an.pitch.name == sn.pitch.name:
+                an.pitch = pick_clean_chord_tone([third_name], an.pitch.midi, a_min, min(a_max, s_m - 3), [s_m, tn.pitch.midi])
+            else:
+                tn.pitch = pick_clean_chord_tone(
+                    [third_name], tn.pitch.midi, max(t_min, bn.pitch.midi + 4), min(t_max, an.pitch.midi - 3), [s_m, an.pitch.midi, bn.pitch.midi]
+                )
+
+        if i > 0:
+            prev_a = a_notes[i - 1].pitch.midi
+            prev_t = t_notes[i - 1].pitch.midi
+            if abs(an.pitch.midi - prev_a) >= 7:
+                an.pitch = pick_clean_chord_tone(triad, prev_a, a_min, min(a_max, s_m - 3), [s_m, tn.pitch.midi])
+            if abs(tn.pitch.midi - prev_t) >= 7:
+                tn.pitch = pick_clean_chord_tone(
+                    triad,
+                    prev_t,
+                    max(t_min, bn.pitch.midi + 4),
+                    min(t_max, an.pitch.midi - 3),
+                    [s_m, an.pitch.midi, bn.pitch.midi],
+                )
+
+
+@app.get("/api/sample")
+@app.get("/api/default-score")
+async def get_sample_score():
+    s = stream.Score()
+    s.metadata = metadata.Metadata()
+    s.metadata.title = "C Major Sample Melody"
+    s.metadata.composer = "AI Smart Score Studio"
+
+    p = stream.Part()
+    p.partName = "Melody"
+
+    notes_data = [
+        ("C4", 1.0), ("D4", 1.0), ("E4", 1.0), ("G4", 1.0),
+        ("A4", 1.0), ("G4", 1.0), ("E4", 2.0),
+        ("F4", 1.0), ("E4", 1.0), ("D4", 1.0), ("C4", 1.0),
+        ("D4", 2.0), ("C4", 2.0),
+    ]
+
+    m = stream.Measure(number=1)
+    m.append(clef.TrebleClef())
+    m.append(key.KeySignature(0))
+
+    beat_count = 0.0
+    m_num = 1
+    for pitch_str, dur in notes_data:
+        if beat_count >= 4.0:
+            p.append(m)
+            m_num += 1
+            m = stream.Measure(number=m_num)
+            beat_count = 0.0
+        m.append(note.Note(pitch_str, quarterLength=dur))
+        beat_count += dur
+    if len(m) > 0:
+        p.append(m)
+
+    s.append(p)
+    analyzed = s.analyze("key")
+    chords = suggest_measure_chords(s, analyzed)
+    return {
+        "xml": score_to_xml_string(s, measures_per_line=4),
+        "key": f"{analyzed.tonic.name} {analyzed.mode}",
+        "chords": chords,
+    }
+
+
+def run_homr_on_image(img_path: str, work_dir: str) -> str:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    homr_exe = shutil.which("homr")
+    if homr_exe:
+        cmd = [homr_exe, img_path]
+    else:
+        cmd = ["python", "-X", "utf8", "-m", "homr", img_path]
+
+    omr_env = os.environ.copy()
+    omr_env["OMP_NUM_THREADS"] = "1"
+    omr_env["OPENBLAS_NUM_THREADS"] = "1"
+    omr_env["MKL_NUM_THREADS"] = "1"
+    omr_env["ORT_DISABLE_ALL_OPTIMIZATION"] = "1"
+    try:
+        from PIL import Image as _PILImage
+        with _PILImage.open(img_path) as _im:
+            if _im.width > 1600:
+                _nh = int(_im.height * (1600.0 / _im.width))
+                _im.convert("RGB").resize((1600, _nh)).save(img_path)
+    except Exception:
+        pass
+    proc = subprocess.run(
+        cmd,
+        cwd=work_dir,
+        env=omr_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    xml_files = sorted(Path(work_dir).glob("*.musicxml")) + sorted(Path(work_dir).glob("*.xml"))
+    if not xml_files:
+        err_msg = (proc.stderr or proc.stdout or "OMR 변환 결과 파일이 생성되지 않았습니다.")[-400:]
+        raise RuntimeError(f"악보 이미지 인식 실패: {err_msg}")
+
+    return xml_files[0].read_text(encoding="utf-8", errors="replace")
+
+
+@app.post("/api/upload")
+async def upload_score(file: UploadFile = File(...)):
+    filename = file.filename or "uploaded_score"
+    ext = Path(filename).suffix.lower()
+    content = await file.read()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        input_path = os.path.join(tmpdir, f"input_score{ext}")
+        with open(input_path, "wb") as f:
+            f.write(content)
+
+        scan_img_path = None
+        try:
+            if ext in [".xml", ".musicxml", ".mxl", ".mid", ".midi"]:
+                s = converter.parse(input_path)
+            elif ext.lower() in [".png", ".jpg", ".jpeg", ".webp"]:
+                from PIL import Image
+                im = Image.open(input_path)
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+                    im = Image.alpha_composite(bg, im.convert("RGBA")).convert("RGB")
+                else:
+                    im = im.convert("RGB")
+
+                if im.width < 1200:
+                    im = im.resize((im.width * 2, im.height * 2), Image.Resampling.LANCZOS)
+
+                clean_img_path = os.path.join(tmpdir, "clean_input.png")
+                im.save(clean_img_path, "PNG")
+                scan_img_path = clean_img_path
+
+                xml_text = run_homr_on_image(clean_img_path, tmpdir)
+                s = converter.parse(xml_text)
+            elif ext == ".pdf":
+                doc = fitz.open(input_path)
+                if len(doc) == 0:
+                    raise HTTPException(status_code=400, detail="빈 PDF 파일입니다.")
+                page = doc[0]
+                pix = page.get_pixmap(dpi=250)
+                img_path = os.path.join(tmpdir, "page_1.png")
+                pix.save(img_path)
+                doc.close()
+                scan_img_path = img_path
+
+                xml_text = run_homr_on_image(img_path, tmpdir)
+                s = converter.parse(xml_text)
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="지원하지 않는 파일 형식입니다. (PDF, PNG, JPG, XML, MusicXML, MIDI 지원)",
+                )
+
+            for p in s.parts:
+                for idx, m in enumerate(p.getElementsByClass(stream.Measure), start=1):
+                    m.number = idx
+
+            parts = list(s.parts)
+            if len(parts) > 1:
+                valid_parts = [p for p in parts if len(p.recurse().notes) > 0]
+                top_part = valid_parts[0] if valid_parts else parts[0]
+                top_part.partName = "Soprano"
+                top_part.partAbbreviation = "S"
+
+                new_score = stream.Score()
+                if s.metadata:
+                    new_score.metadata = s.metadata
+                new_score.insert(0, top_part)
+                s = new_score
+
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"악보 변환 오류: {str(e)}")
+
+        if not isinstance(s, stream.Score):
+            wrapper = stream.Score()
+            wrapper.insert(0, s)
+            s = wrapper
+
+        s = normalize_score_measures(s)
+        if scan_img_path:
+            s = detect_and_inject_repeats(scan_img_path, s)
+
+        if not s.metadata:
+            s.metadata = metadata.Metadata()
+        s.metadata.title = Path(filename).stem
+
+        first_ks = s.recurse().getElementsByClass(key.KeySignature).first()
+        detected_mode = s.analyze("key").mode
+        if first_ks is not None:
+            analyzed = first_ks.asKey(detected_mode)
+        else:
+            analyzed = s.analyze("key")
+
+        chords = suggest_measure_chords(s, analyzed)
+        return {
+            "xml": score_to_xml_string(s, measures_per_line=4),
+            "key": f"{analyzed.tonic.name} {analyzed.mode}",
+            "chords": chords,
+        }
+
+
+@app.post("/api/process")
+async def process_score(
+    xml_data: str = Form(...),
+    semitones: int = Form(0),
+    solfege_mode: str = Form("none"),
+    make_satb: bool = Form(False),
+    sop_octave_up: bool = Form(True),
+    active_parts: str = Form("Soprano,Alto,Tenor,Bass"),
+    show_chords: bool = Form(False),
+    chords_json: str = Form("[]"),
+    accompaniment_style: str = Form("none"),
+    show_accompaniment: bool = Form(True),
+):
+    s = converter.parse(xml_data)
+    if not isinstance(s, stream.Score):
+        wrapper = stream.Score()
+        wrapper.insert(0, s)
+        s = wrapper
+
+    orig_mode = s.analyze("key").mode
+    first_ks = s.recurse().getElementsByClass(key.KeySignature).first()
+    if first_ks is not None:
+        current_sharps = first_ks.sharps
+    else:
+        current_sharps = s.analyze("key").sharps
+
+    if semitones != 0:
+        FIFTHS_DELTA = {
+            0: 0, 1: -5, 2: 2, 3: -3, 4: 4, 5: -1,
+            6: 6, 7: 1, 8: -4, 9: 3, 10: -2, 11: 5,
+        }
+        mod_semi = semitones % 12
+        delta_sharps = FIFTHS_DELTA[mod_semi]
+
+        raw_new_sharps = current_sharps + delta_sharps
+        if raw_new_sharps > 6:
+            new_sharps = raw_new_sharps - 12
+        elif raw_new_sharps < -6:
+            new_sharps = raw_new_sharps + 12
+        else:
+            new_sharps = raw_new_sharps
+
+        old_tonic = key.KeySignature(current_sharps).asKey().tonic
+        new_tonic = key.KeySignature(new_sharps).asKey().tonic
+        iv = interval.Interval(old_tonic, new_tonic)
+
+        while iv.semitones > semitones:
+            iv = interval.Interval(iv.semitones - 12)
+        while iv.semitones < semitones:
+            iv = interval.Interval(iv.semitones + 12)
+
+        if semitones == -3:
+            iv = interval.Interval("m-3")
+        elif semitones == 9:
+            iv = interval.Interval("M6")
+        elif semitones == -15:
+            iv = interval.Interval("m-10")
+
+        s = s.transpose(iv)
+        current_sharps = new_sharps
+
+        target_containers = list(s.parts) if s.parts else [s]
+        for p in target_containers:
+            for ks in list(p.recurse().getElementsByClass(key.KeySignature)):
+                if ks.activeSite is not None:
+                    ks.activeSite.remove(ks)
+            first_m = p.recurse().getElementsByClass(stream.Measure).first()
+            if first_m is not None:
+                first_m.insert(0, key.KeySignature(current_sharps))
+            for n in p.recurse().notes:
+                if isinstance(n, note.Note) and n.pitch.accidental is not None:
+                    n.pitch.accidental.displayStatus = None
+            p.makeAccidentals(inPlace=True)
+
+    analyzed_key = key.KeySignature(current_sharps).asKey(orig_mode)
+    tonic_pc = analyzed_key.tonic.pitchClass
+
+    raw_chords = json.loads(chords_json) if chords_json else []
+    if not raw_chords:
+        final_chords = suggest_measure_chords(s, analyzed_key)
+    else:
+        final_chords = []
+        for c_str in raw_chords:
+            clean_c = c_str.strip()
+            if not clean_c:
+                final_chords.append("")
+                continue
+            if semitones != 0:
+                try:
+                    cs = harmony.ChordSymbol(clean_c.replace("b", "-"))
+                    cs_trans = cs.transpose(iv if "iv" in locals() else semitones)
+                    root_p = cs_trans.root()
+                    if analyzed_key.sharps < 0 and root_p.accidental and root_p.accidental.alter > 0:
+                        cs_trans = cs_trans.transpose("d2")
+                    elif analyzed_key.sharps >= 0 and root_p.accidental and root_p.accidental.alter < 0:
+                        cs_trans = cs_trans.transpose("A-2")
+                    fig = cs_trans.figure.replace("-", "b")
+                    final_chords.append(fig)
+                except Exception:
+                    final_chords.append(clean_c)
+            else:
+                final_chords.append(clean_c)
+
+    if make_satb:
+        new_score = stream.Score()
+        new_score.metadata = metadata.Metadata()
+        new_score.metadata.title = s.metadata.title if (s.metadata and s.metadata.title) else "SATB Vocal Quartet"
+        new_score.metadata.composer = "AI Smart Score Studio"
+
+        if s.parts:
+            melody_source = max(s.parts, key=lambda p: len(list(p.recurse().notes)))
+        else:
+            melody_source = s
+
+        measures = list(melody_source.recurse().getElementsByClass(stream.Measure))
+        notes_in_measures = sum(len(list(m.recurse().notes)) for m in measures)
+        if not measures or notes_in_measures == 0:
+            rebuilt = melody_source.flatten().notesAndRests.stream().makeMeasures()
+            measures = list(rebuilt.getElementsByClass(stream.Measure))
+
+        ts_list = s.recurse().getElementsByClass("TimeSignature")
+        ts_orig = ts_list[0] if ts_list else None
+        expected_bar_ql = ts_orig.barDuration.quarterLength if ts_orig else 4.0
+
+        merged_measures = []
+        for m in measures:
+            m_ql = sum(el.quarterLength for el in m.recurse().notesAndRests)
+            if merged_measures:
+                prev_m = merged_measures[-1]
+                prev_ql = sum(el.quarterLength for el in prev_m.recurse().notesAndRests)
+                if len(merged_measures) > 1 and prev_ql < expected_bar_ql and round(prev_ql + m_ql, 2) <= expected_bar_ql:
+                    for el in list(m.recurse().notesAndRests):
+                        prev_m.append(el)
+                    continue
+            merged_measures.append(m)
+        measures = merged_measures
+        if not raw_chords and len(final_chords) != len(measures):
+            temp_score = stream.Score()
+            temp_part = stream.Part()
+            for mm in measures:
+                temp_part.append(mm)
+            temp_score.insert(0, temp_part)
+            final_chords = suggest_measure_chords(temp_score, analyzed_key)
+
+        sop_shift = 12 if sop_octave_up else 0
+        sop_shift_offset = 0 if sop_octave_up else 12
+
+        all_sop_midis = []
+        for m in measures:
+            for el in m.recurse().notes:
+                mn = extract_melody_from_element(el)
+                if mn is not None:
+                    all_sop_midis.append(mn.pitch.transpose(sop_shift).midi)
+        sop_avg_midi = (sum(all_sop_midis) / len(all_sop_midis)) if all_sop_midis else 72.0
+        is_low_sop = sop_avg_midi < 67
+
+        soprano = stream.Part(id="Soprano")
+        alto = stream.Part(id="Alto")
+        tenor = stream.Part(id="Tenor")
+        bass = stream.Part(id="Bass")
+
+        soprano.partName = "Soprano"
+        alto.partName = "Alto"
+        tenor.partName = "Tenor"
+        bass.partName = "Bass"
+
+        prev_a = None
+        prev_t = None
+        prev_b = None
+        note_triads_log: List[List[str]] = []
+
+        total_measures = len(measures)
+
+        def build_triad_from_degree(r_deg: int) -> List[str]:
+            r = analyzed_key.pitchFromDegree(r_deg)
+            t = analyzed_key.pitchFromDegree(((r_deg + 1) % 7) + 1)
+            f = analyzed_key.pitchFromDegree(((r_deg + 3) % 7) + 1)
+            return [r.name, t.name, f.name]
+
+        half_bar_ql = (expected_bar_ql / 2.0) if expected_bar_ql > 0 else 2.0
+
+        def choose_half_bar_triad(anchor_pitch: pitch.Pitch, default_triad: List[str], is_final: bool) -> List[str]:
+            if is_final:
+                return build_triad_from_degree(1)
+            if anchor_pitch.name in default_triad:
+                return default_triad
+            deg = analyzed_key.getScaleDegreeFromPitch(anchor_pitch)
+            # 멜로디 음이 3화음의 3음이나 근음이 되도록 자연스러운 다이아토닉 화음 배정
+            mapping = {1: 6, 2: 5, 3: 1, 4: 4, 5: 1, 6: 4, 7: 5}
+            return build_triad_from_degree(mapping.get(deg, 1))
+
+        for idx, m in enumerate(measures):
+            m_num = idx + 1
+            m_s = stream.Measure(number=m_num)
+            m_a = stream.Measure(number=m_num)
+            m_t = stream.Measure(number=m_num)
+            m_b = stream.Measure(number=m_num)
+
+            if idx == 0:
+                m_s.insert(0, clef.TrebleClef())
+                m_a.insert(0, clef.TrebleClef())
+                m_t.insert(0, clef.BassClef())
+                m_b.insert(0, clef.BassClef())
+
+                for target_m in [m_s, m_a, m_t, m_b]:
+                    target_m.append(key.KeySignature(current_sharps))
+                    if ts_orig:
+                        target_m.append(ts_orig)
+
+            m_chord_str = final_chords[idx] if idx < len(final_chords) and final_chords[idx] else ""
+            base_triad = []
+            if m_chord_str:
+                try:
+                    cs_obj = harmony.ChordSymbol(m_chord_str.replace("b", "-"))
+                    if cs_obj.pitches:
+                        base_triad = [p.name for p in cs_obj.pitches[:3]]
+                except Exception:
+                    base_triad = []
+            if len(base_triad) < 3:
+                base_triad = build_triad_from_degree(1)
+
+            is_last_measure = idx == total_measures - 1
+            raw_elements = list(m.recurse().notesAndRests)
+
+            first_half_anchor = None
+            second_half_anchor = None
+            scan_beat = 0.0
+            for el in raw_elements:
+                mn = extract_melody_from_element(el)
+                if mn is not None:
+                    p_shifted = mn.pitch.transpose(sop_shift)
+                    if scan_beat < half_bar_ql and first_half_anchor is None:
+                        first_half_anchor = p_shifted
+                    elif scan_beat >= half_bar_ql and second_half_anchor is None:
+                        second_half_anchor = p_shifted
+                scan_beat += el.quarterLength
+
+            triad_first_half = (
+                choose_half_bar_triad(first_half_anchor, base_triad, is_last_measure and second_half_anchor is None)
+                if first_half_anchor is not None
+                else base_triad
+            )
+            triad_second_half = (
+                choose_half_bar_triad(second_half_anchor, triad_first_half, is_last_measure)
+                if second_half_anchor is not None
+                else triad_first_half
+            )
+
+            cur_beat = 0.0
+            for n_idx, el in enumerate(raw_elements):
+                mel_note = extract_melody_from_element(el)
+                q_len = el.quarterLength
+
+                if mel_note is not None:
+                    s_pitch = mel_note.pitch.transpose(sop_shift)
+                    n_s = note.Note(s_pitch, quarterLength=q_len)
+                    if mel_note.tie is not None:
+                        n_s.tie = tie.Tie(mel_note.tie.type)
+
+                    is_final_note = is_last_measure and (n_idx == len(raw_elements) - 1)
+                    is_tied_cont = mel_note.tie is not None and mel_note.tie.type in ("continue", "stop")
+
+                    active_triad = triad_first_half if cur_beat < half_bar_ql else triad_second_half
+                    if is_final_note:
+                        active_triad = build_triad_from_degree(1)
+                    note_triads_log.append(active_triad)
+
+                    if is_tied_cont and prev_a is not None and prev_t is not None and prev_b is not None:
+                        a_pitch = pitch.Pitch(midi=prev_a)
+                        t_pitch = pitch.Pitch(midi=prev_t)
+                        b_pitch = pitch.Pitch(midi=prev_b)
+                    else:
+                        root_name, third_name, fifth_name = active_triad[0], active_triad[1], active_triad[2]
+
+                        is_weak_eighth = (q_len <= 0.5) and (round(cur_beat % 1.5, 2) != 0.0) and (round(cur_beat % 1.0, 2) != 0.0)
+                        if is_weak_eighth and prev_b is not None:
+                            b_pitch = pitch.Pitch(midi=prev_b)
+                        else:
+                            target_b = (tonic_pc + 48 - sop_shift_offset) if is_final_note else (prev_b or (42 if is_low_sop else 48))
+                            b_min_limit = 35 if is_low_sop else 43
+                            b_max_limit = 52 if is_low_sop else 58
+                            b_pitch = find_closest_pitch(root_name, b_min_limit, b_max_limit, target_b)
+
+                        rem_names = [name for name in active_triad if name != s_pitch.name]
+                        if not rem_names:
+                            rem_names = [third_name, fifth_name]
+
+                        a_candidates = []
+                        for name in rem_names:
+                            for octv in range(3, 6):
+                                cand = pitch.Pitch(f"{name}{octv}")
+                                if 3 <= (s_pitch.midi - cand.midi) <= 9:
+                                    a_candidates.append(cand)
+
+                        if a_candidates:
+                            if prev_a is not None:
+                                a_pitch = min(a_candidates, key=lambda x: abs(x.midi - prev_a))
+                            else:
+                                a_pitch = min(a_candidates, key=lambda x: abs((s_pitch.midi - x.midi) - 5))
+                        else:
+                            a_pitch = find_closest_pitch(rem_names[0], 45, s_pitch.midi - 3, s_pitch.midi - 5)
+
+                        tenor_name = rem_names[1] if (len(rem_names) > 1 and rem_names[0] == a_pitch.name) else rem_names[0]
+                        if tenor_name == a_pitch.name and root_name != a_pitch.name:
+                            tenor_name = root_name
+
+                        t_min = max(40 if is_low_sop else 46, b_pitch.midi + 4)
+                        t_max = max(t_min, min(58 if is_low_sop else 62, a_pitch.midi - 3))
+                        ideal_t = prev_t if prev_t is not None else ((a_pitch.midi + b_pitch.midi) // 2)
+                        t_pitch = find_closest_pitch(tenor_name, t_min, t_max, ideal_t)
+
+                    prev_a, prev_t, prev_b = a_pitch.midi, t_pitch.midi, b_pitch.midi
+
+                    n_a = note.Note(a_pitch, quarterLength=q_len)
+                    n_t = note.Note(t_pitch, quarterLength=q_len)
+                    n_b = note.Note(b_pitch, quarterLength=q_len)
+                    if mel_note.tie is not None:
+                        n_a.tie = tie.Tie(mel_note.tie.type)
+                        n_t.tie = tie.Tie(mel_note.tie.type)
+                        n_b.tie = tie.Tie(mel_note.tie.type)
+
+                    m_s.append(n_s)
+                    m_a.append(n_a)
+                    m_t.append(n_t)
+                    m_b.append(n_b)
+                elif isinstance(el, note.Rest):
+                    for target_m in [m_s, m_a, m_t, m_b]:
+                        target_m.append(note.Rest(quarterLength=q_len))
+
+                cur_beat += q_len
+
+            if idx == 0:
+                bar_ql = sum(el.quarterLength for el in m_s.notesAndRests)
+                if 0 < bar_ql < expected_bar_ql:
+                    for target_m in (m_s, m_a, m_t, m_b):
+                        target_m.padAsAnacrusis()
+
+            soprano.append(m_s)
+            alto.append(m_a)
+            tenor.append(m_t)
+            bass.append(m_b)
+
+        review_and_refine_satb(soprano, alto, tenor, bass, note_triads_log, analyzed_key, sop_avg_midi)
+
+        selected_list = [p.strip() for p in active_parts.split(",") if p.strip()]
+        part_map = {
+            "Soprano": soprano,
+            "Alto": alto,
+            "Tenor": tenor,
+            "Bass": bass,
+        }
+        chosen_parts = [part_map[name] for name in ["Soprano", "Alto", "Tenor", "Bass"] if name in selected_list]
+        if not chosen_parts:
+            chosen_parts = [soprano]
+
+        for part in chosen_parts:
+            for n in part.recurse().notes:
+                if isinstance(n, note.Note) and n.pitch.accidental is not None:
+                    n.pitch.accidental.displayStatus = None
+            part.makeAccidentals(inPlace=True)
+            new_score.insert(0, part)
+        s = new_score
+
+    top_part = s.parts[0] if s.parts else s
+    for idx, m in enumerate(top_part.recurse().getElementsByClass(stream.Measure)):
+        for existing_cs in list(m.getElementsByClass(harmony.ChordSymbol)):
+            m.remove(existing_cs)
+        if show_chords and idx < len(final_chords) and final_chords[idx]:
+            try:
+                cs_obj = harmony.ChordSymbol(final_chords[idx].replace("b", "-"))
+                m.insert(0, cs_obj)
+            except Exception:
+                pass
+
+    for n in s.recurse().notes:
+        if isinstance(n, note.Note):
+            n.lyrics = []
+            if solfege_mode == "fixed":
+                n.lyric = SOLFEGE_KO[n.pitch.pitchClass]
+            elif solfege_mode == "movable":
+                diff = (n.pitch.pitchClass - tonic_pc) % 12
+                n.lyric = SOLFEGE_KO[diff]
+
+    if accompaniment_style in ("arpeggio", "chord"):
+        ref_part = s.parts[0] if s.parts else s
+        ref_measures = list(ref_part.recurse().getElementsByClass(stream.Measure))
+        ts_list = s.recurse().getElementsByClass("TimeSignature")
+        ts_orig = ts_list[0] if ts_list else None
+
+        piano_rh, piano_lh = build_piano_accompaniment_parts(
+            ref_measures, final_chords, analyzed_key, current_sharps, ts_orig, accompaniment_style
+        )
+
+        audio_score = stream.Score()
+        audio_score.metadata = s.metadata
+        for p in (list(s.parts) if s.parts else [s]):
+            audio_score.insert(0, p)
+        audio_score.insert(0, piano_rh)
+        audio_score.insert(0, piano_lh)
+
+        audio_xml = score_to_xml_string(audio_score, measures_per_line=4)
+
+        if show_accompaniment:
+            display_xml = audio_xml
+        else:
+            display_xml = score_to_xml_string(s, measures_per_line=4)
+    else:
+        display_xml = score_to_xml_string(s, measures_per_line=4)
+        audio_xml = display_xml
+
+    return {
+        "xml": display_xml,
+        "audio_xml": audio_xml,
+        "key": f"{analyzed_key.tonic.name} {analyzed_key.mode}",
+        "chords": final_chords,
+    }
+
+
+@app.post("/api/export/midi")
+async def export_midi(xml_data: str = Form(...), bpm: int = Form(100)):
+    try:
+        s = converter.parse(xml_data)
+        for mm in list(s.recurse().getElementsByClass(tempo.MetronomeMark)):
+            if mm.activeSite is not None:
+                mm.activeSite.remove(mm)
+
+        mark = tempo.MetronomeMark(number=max(20, min(300, bpm)))
+        s.insert(0, mark)
+        for p in s.parts:
+            p.insert(0, tempo.MetronomeMark(number=max(20, min(300, bpm))))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            midi_path = os.path.join(tmpdir, "exported_score.mid")
+            s.write("midi", fp=midi_path)
+            with open(midi_path, "rb") as f:
+                midi_bytes = f.read()
+        return Response(
+            content=midi_bytes,
+            media_type="audio/midi",
+            headers={"Content-Disposition": f'attachment; filename="smart_score_{bpm}bpm.mid"'},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"MIDI 변환 오류: {str(e)}")
