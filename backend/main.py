@@ -815,7 +815,7 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
             keep_mask = np.zeros(ch, dtype=bool)
             for s_top, s_bot in sub_sys:
                 staff_h = max(25, s_bot - s_top)
-                margin = int(staff_h * 0.65)
+                margin = int(staff_h * 0.85)
                 keep_mask[max(0, s_top - margin):min(ch, s_bot + margin)] = True
             crop[~keep_mask] = 255
 
@@ -860,6 +860,27 @@ def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
                 for sub in list(child):
                     if sub.tag.split("}")[-1] == "ending":
                         child.remove(sub)
+    return sanitize_omr_xml('<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode"))
+
+
+def sanitize_omr_xml(xml_str: str) -> str:
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(xml_str)
+    for elem in root.iter():
+        for child in list(elem):
+            tag = child.tag.split("}")[-1]
+            if tag == "clef-octave-change":
+                elem.remove(child)
+            elif tag == "barline":
+                # 1·2번 볼타 괄호(ending) 및 오인식 도돌이표(repeat) 제거
+                for sub in list(child):
+                    sub_tag = sub.tag.split("}")[-1]
+                    if sub_tag in ("ending", "repeat"):
+                        child.remove(sub)
+                # 겹세로줄 등 비정상 bar-style을 일반 세로줄로 정리
+                for sub in list(child):
+                    if sub.tag.split("}")[-1] == "bar-style" and sub.text in ("light-heavy", "heavy-light"):
+                        sub.text = "regular"
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
 
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
@@ -925,7 +946,7 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
     for c in candidates:
         if os.path.exists(c):
             with open(c, "r", encoding="utf-8") as xf:
-                    return xf.read()
+                    return sanitize_omr_xml(xf.read())
 
     xml_files = sorted(Path(work_dir).glob("*.musicxml")) + sorted(Path(work_dir).glob("*.xml"))
     if not xml_files:
