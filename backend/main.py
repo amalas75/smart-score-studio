@@ -852,10 +852,10 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                 comp_w = max_x - min_x + 1
                 comp_h = max_y - min_y + 1
 
-                if comp_w >= int(sh * 1.2) and int(sh * 0.18) <= comp_h <= int(sh * 0.75):
+                if comp_w >= int(sh * 0.85) and int(sh * 0.15) <= comp_h <= int(sh * 0.80):
                     left_leg_pixels = sum(1 for py, px in comp if px <= min_x + 4)
                     top_bar_xs = len(set(px for py, px in comp if py <= min_y + 3))
-                    if left_leg_pixels >= 2 and top_bar_xs >= comp_w * 0.70:
+                    if left_leg_pixels >= 2 and top_bar_xs >= comp_w * 0.62:
                         for py, px in comp:
                             keep_zone[py, px] = True
                         num_x1 = max(0, min_x)
@@ -895,7 +895,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 
 
 def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
-    """music21 대신 최종 MusicXML 트리에 <ending> 태그를 직접 삽입해 볼타 괄호가 다음 마디로 새어나가지 않게 합니다."""
+    """기존 <barline>과 병합해 <ending type="start">와 <ending type="stop|discontinue">를 삽입합니다."""
     if not scan_img_path:
         return xml_str
     try:
@@ -904,8 +904,7 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
 
         im = Image.open(scan_img_path).convert("RGB")
         _, voltas = clean_lyrics_and_chords(im, return_voltas=True)
-        # 1번과 2번 쌍이 검출된 경우에만 삽입
-        if len(voltas) == 0:
+        if not voltas:
             return xml_str
 
         root = ET.fromstring(xml_str)
@@ -926,19 +925,18 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
             if start_m is None or end_m is None:
                 continue
 
-            # 시작 마디 왼쪽 barline에 <ending number="1|2" type="start"/> 삽입
+            # 시작 마디 왼쪽 barline 찾기 또는 생성
             left_bl = None
             for child in list(start_m):
-                if child.tag.split("}")[-1] == "barline" and child.get("location") == "left":
+                if child.tag.split("}")[-1] == "barline" and (child.get("location") in (None, "left")):
                     left_bl = child
                     break
             if left_bl is None:
                 left_bl = ET.Element("barline", {"location": "left"})
                 start_m.insert(0, left_bl)
-            el_start = ET.Element("ending", {"number": str(v_idx), "type": "start"})
-            left_bl.append(el_start)
+            left_bl.append(ET.Element("ending", {"number": str(v_idx), "type": "start"}))
 
-            # 끝 마디 오른쪽 barline에 <ending number="1|2" type="stop|discontinue"/> 삽입
+            # 끝 마디 오른쪽 barline 찾기 (기존 도돌이표 barline 재사용) 또는 생성
             right_bl = None
             for child in list(end_m):
                 if child.tag.split("}")[-1] == "barline" and child.get("location") == "right":
@@ -947,8 +945,7 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
             if right_bl is None:
                 right_bl = ET.Element("barline", {"location": "right"})
                 end_m.append(right_bl)
-            el_end = ET.Element("ending", {"number": str(v_idx), "type": end_type})
-            right_bl.append(el_end)
+            right_bl.append(ET.Element("ending", {"number": str(v_idx), "type": end_type}))
 
         return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
     except Exception:
