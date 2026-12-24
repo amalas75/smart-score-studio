@@ -694,7 +694,36 @@ async def get_sample_score():
     }
 
 
+
+def delegate_omr_to_worker(img_path: str) -> str | None:
+    worker_url = os.environ.get("OMR_WORKER_URL", "").strip().rstrip("/")
+    if not worker_url:
+        return None
+    import urllib.request, uuid
+    boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
+    filename = os.path.basename(img_path)
+    with open(img_path, "rb") as f:
+        file_bytes = f.read()
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: image/png\r\n\r\n"
+    ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    req = urllib.request.Request(
+        f"{worker_url}/api/upload-image",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        import json
+        data = json.loads(resp.read().decode("utf-8"))
+        return data.get("xml")
+
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
+    delegated = delegate_omr_to_worker(img_path)
+    if delegated:
+        return delegated
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
