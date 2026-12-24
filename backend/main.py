@@ -696,6 +696,7 @@ async def get_sample_score():
 
 
 def delegate_omr_to_worker(img_path: str) -> str | None:
+    import urllib.request, urllib.error, uuid, json
     worker_url = os.environ.get("OMR_WORKER_URL", "").strip().strip("[]()").rstrip("/")
     if not worker_url:
         return None
