@@ -721,9 +721,15 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         return data.get("xml")
 
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
-    delegated = delegate_omr_to_worker(img_path)
-    if delegated:
-        return delegated
+    worker_url = os.environ.get("OMR_WORKER_URL", "").strip()
+    if worker_url:
+        try:
+            delegated = delegate_omr_to_worker(img_path)
+            if delegated:
+                return delegated
+            raise RuntimeError("OMR 워커가 빈 XML을 반환했습니다.")
+        except Exception as e:
+            raise RuntimeError(f"OMR 워커({worker_url}) 연결 실패: {e}")
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
