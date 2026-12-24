@@ -1,3 +1,5 @@
+import urllib.request
+import urllib.error
 import io
 import json
 import os
