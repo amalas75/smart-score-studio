@@ -710,7 +710,7 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         f"Content-Type: image/png\r\n\r\n"
     ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
     req = urllib.request.Request(
-        f"{worker_url}/api/upload-image",
+        f"{worker_url}/api/upload",
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
