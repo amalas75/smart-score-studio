@@ -793,7 +793,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
         prev_bot = systems[idx - 1][1] if idx > 0 else header_cut_y
         next_top = systems[idx + 1][0] if idx + 1 < len(systems) else h
 
-        band_top = max(header_cut_y, (prev_bot + s_top) // 2) if idx > 0 else header_cut_y
+        band_top = max(header_cut_y, prev_bot + int(sh * 0.45)) if idx > 0 else header_cut_y
         band_bot = min(h, (s_bot + next_top) // 2) if idx + 1 < len(systems) else min(h, s_bot + int(sh * 1.8))
 
         # 해당 단의 내부 세로줄(barline) 위치 검출
@@ -906,6 +906,7 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
 
         im = Image.open(scan_img_path).convert("RGB")
         _, voltas = clean_lyrics_and_chords(im, return_voltas=True)
+        print(f"[VOLTA DEBUG] detected={voltas}", flush=True)
         if not voltas:
             return xml_str
 
