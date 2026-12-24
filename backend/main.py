@@ -760,10 +760,7 @@ def _detect_true_staves(ink):
 
 def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
     """
-    1단계: 제목 영역 제거 (첫 번째 오선 상단 여유 위쪽 헤더 전체)
-    2단계: 작사·작곡자 영역 제거 (첫 번째 오선 좌·우 상단 텍스트 전체)
-    3단계: 가사 영역 제거 (각 오선 아래쪽 가사 전체)
-    4단계: 기타코드 제거 (각 오선 위쪽에서 ┌1. / ┌2. 볼타 괄호만 남기고 코드 글자 전부 제거)
+    1) 제목 제거 -> 2) 작사·작곡자 제거 -> 3) 가사 제거 -> 4) 기타코드 제거(볼타 괄호 보존)
     """
     from PIL import Image
     import numpy as np
@@ -779,7 +776,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 
     cleaned = rgb.copy()
 
-    # [1단계: 제목 제거] & [2단계: 작사·작곡자 제거]
+    # 1·2단계: 제목 및 작사·작곡자 헤더 제거
     first_top, first_bot = systems[0]
     first_sh = max(20, first_bot - first_top)
     header_cut_y = max(0, first_top - int(first_sh * 1.75))
@@ -788,6 +785,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
         ink[0:header_cut_y, :] = False
 
     detected_voltas = []
+    cum_measures = 0
 
     for idx, (s_top, s_bot) in enumerate(systems):
         sh = max(20, s_bot - s_top)
@@ -814,14 +812,15 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
         internal_bars = [bx for bx in bar_xs if bx > w * 0.12]
         measures_in_sys = max(1, len(internal_bars))
 
-        # [3단계: 가사 제거] 오선 아래쪽 가사 전체 제거
+        # 3단계: 가사 제거
         lyric_start_y = min(band_bot, s_bot + int(sh * 0.62))
         if lyric_start_y < band_bot:
             cleaned[lyric_start_y:band_bot, :] = 255
             ink[lyric_start_y:band_bot, :] = False
 
-        # [4단계: 기타코드 제거 & 1·2번 볼타(┌──) 괄호 보존]
-        chord_bot_y = max(band_top, s_top - int(sh * 0.48))
+        # 4단계: 기타코드 제거 & 오선 위쪽에 떠 있는 볼타 괄호만 검출 (0.65*sh 이상 위쪽만 검사해 오선·음표빔 배제)
+        chord_bot_y = max(band_top, s_top - int(sh * 0.65))
+        sys_volta = None
         if band_top < chord_bot_y:
             zone = ink[band_top:chord_bot_y, :]
             zh, zw = zone.shape
@@ -853,11 +852,10 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                 comp_w = max_x - min_x + 1
                 comp_h = max_y - min_y + 1
 
-                # 왼쪽 수직 꺾임(┌)이 있는 평평한 수평 볼타 괄호 판별
                 if comp_w >= int(sh * 1.2) and int(sh * 0.18) <= comp_h <= int(sh * 0.75):
                     left_leg_pixels = sum(1 for py, px in comp if px <= min_x + 4)
                     top_bar_xs = len(set(px for py, px in comp if py <= min_y + 3))
-                    if left_leg_pixels >= max(4, int(sh * 0.18)) and top_bar_xs >= comp_w * 0.72:
+                    if left_leg_pixels >= max(4, int(sh * 0.18)) and top_bar_xs >= comp_w * 0.75:
                         for py, px in comp:
                             keep_zone[py, px] = True
                         num_x1 = max(0, min_x)
@@ -875,77 +873,86 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                             if max_x > bx - 20:
                                 m_end_in_sys = max(m_start_in_sys, b_idx)
 
-                        detected_voltas.append({
+                        cand = {
                             "sys_idx": idx,
-                            "measures_in_sys": measures_in_sys,
-                            "m_start_in_sys": m_start_in_sys,
-                            "m_end_in_sys": min(measures_in_sys - 1, m_end_in_sys),
-                            "x_start": min_x,
-                        })
+                            "m_start": cum_measures + m_start_in_sys + 1,
+                            "m_end": cum_measures + min(measures_in_sys - 1, m_end_in_sys) + 1,
+                            "width": comp_w,
+                        }
+                        if sys_volta is None or cand["width"] > sys_volta["width"]:
+                            sys_volta = cand
 
             sub_clean = cleaned[band_top:chord_bot_y, :]
             sub_clean[~keep_zone] = 255
             cleaned[band_top:chord_bot_y, :] = sub_clean
 
-    detected_voltas.sort(key=lambda v: (v["sys_idx"], v["x_start"]))
+        if sys_volta is not None:
+            detected_voltas.append(sys_volta)
+        cum_measures += measures_in_sys
+
     out_img = Image.fromarray(cleaned)
     return (out_img, detected_voltas) if return_voltas else out_img
 
 
-def apply_detected_voltas(scan_img_path: str, score_obj: stream.Score) -> stream.Score:
-    """검출된 1·2번 볼타 괄호를 각 단의 정확한 마디에 삽입하고 1번은 닫힘(stop), 2번은 열림(discontinue)으로 설정합니다."""
+def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
+    """music21 대신 최종 MusicXML 트리에 <ending> 태그를 직접 삽입해 볼타 괄호가 다음 마디로 새어나가지 않게 합니다."""
+    if not scan_img_path:
+        return xml_str
     try:
         from PIL import Image
-        import numpy as np
+        import xml.etree.ElementTree as ET
+
         im = Image.open(scan_img_path).convert("RGB")
         _, voltas = clean_lyrics_and_chords(im, return_voltas=True)
-        if not voltas:
-            return score_obj
+        # 1번과 2번 쌍이 검출된 경우에만 삽입
+        if len(voltas) < 2:
+            return xml_str
 
-        parts = list(score_obj.parts)
-        if not parts:
-            return score_obj
-        measures = list(parts[0].getElementsByClass(stream.Measure))
-        if not measures:
-            return score_obj
-
-        gray = np.array(im.convert("L"))
-        ink = gray < 185
-        w = gray.shape[1]
-        systems = _detect_true_staves(ink)
-        sys_offsets = []
-        cum = 0
-        for s_top, s_bot in systems:
-            sh = max(20, s_bot - s_top)
-            col_ink = np.sum(ink[s_top:s_bot + 1, :], axis=0)
-            bar_cols = np.where(col_ink >= sh * 0.85)[0]
-            bar_xs = []
-            if len(bar_cols) > 0:
-                bs = bp = int(bar_cols[0])
-                for bx in bar_cols[1:]:
-                    bx = int(bx)
-                    if bx - bp > 10:
-                        bar_xs.append((bs + bp) // 2)
-                        bs = bx
-                    bp = bx
-                bar_xs.append((bs + bp) // 2)
-            internal_bars = [bx for bx in bar_xs if bx > w * 0.12]
-            sys_offsets.append(cum)
-            cum += max(1, len(internal_bars))
+        root = ET.fromstring(xml_str)
+        measures_by_num = {}
+        for m in root.iter():
+            if m.tag.split("}")[-1] == "measure":
+                num_str = m.get("number")
+                if num_str and num_str.isdigit():
+                    measures_by_num[int(num_str)] = m
 
         for v_idx, v in enumerate(voltas[:2], start=1):
-            s_idx = v["sys_idx"]
-            base_offset = sys_offsets[s_idx] if s_idx < len(sys_offsets) else int(s_idx * 4)
-            m1 = min(len(measures) - 1, base_offset + v["m_start_in_sys"])
-            m2 = min(len(measures) - 1, max(m1, base_offset + v["m_end_in_sys"]))
-            target_measures = measures[m1:m2 + 1]
-            if target_measures:
-                rb = spanner.RepeatBracket(target_measures, number=str(v_idx))
-                rb.overrideDisplay = "stop" if v_idx == 1 else "discontinue"
-                parts[0].insert(0, rb)
+            m_start = v["m_start"]
+            m_end = max(m_start, v["m_end"])
+            end_type = "stop" if v_idx == 1 else "discontinue"
+
+            start_m = measures_by_num.get(m_start)
+            end_m = measures_by_num.get(m_end)
+            if start_m is None or end_m is None:
+                continue
+
+            # 시작 마디 왼쪽 barline에 <ending number="1|2" type="start"/> 삽입
+            left_bl = None
+            for child in list(start_m):
+                if child.tag.split("}")[-1] == "barline" and child.get("location") == "left":
+                    left_bl = child
+                    break
+            if left_bl is None:
+                left_bl = ET.Element("barline", {"location": "left"})
+                start_m.insert(0, left_bl)
+            el_start = ET.Element("ending", {"number": str(v_idx), "type": "start"})
+            left_bl.append(el_start)
+
+            # 끝 마디 오른쪽 barline에 <ending number="1|2" type="stop|discontinue"/> 삽입
+            right_bl = None
+            for child in list(end_m):
+                if child.tag.split("}")[-1] == "barline" and child.get("location") == "right":
+                    right_bl = child
+                    break
+            if right_bl is None:
+                right_bl = ET.Element("barline", {"location": "right"})
+                end_m.append(right_bl)
+            el_end = ET.Element("ending", {"number": str(v_idx), "type": end_type})
+            right_bl.append(el_end)
+
+        return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
     except Exception:
-        pass
-    return score_obj
+        return xml_str
 
 
 def enhance_score_image(pil_img):
@@ -1236,8 +1243,7 @@ async def upload_score(file: UploadFile = File(...)):
             s = wrapper
 
         s = normalize_score_measures(s)
-        if scan_img_path:
-            s = apply_detected_voltas(scan_img_path, s)
+
         # 오인식(코드/크레센도/가사를 도돌이표 및 1·2번 괄호로 판별) 방지를 위해 수동 주입 비활성화
         # if scan_img_path:
         #     s = detect_and_inject_repeats(scan_img_path, s)
@@ -1254,8 +1260,10 @@ async def upload_score(file: UploadFile = File(...)):
             analyzed = s.analyze("key")
 
         chords = suggest_measure_chords(s, analyzed)
+        final_xml = score_to_xml_string(s, measures_per_line=4)
+        final_xml = inject_voltas_into_xml(final_xml, scan_img_path)
         return {
-            "xml": score_to_xml_string(s, measures_per_line=4),
+            "xml": final_xml,
             "key": f"{analyzed.tonic.name} {analyzed.mode}",
             "chords": chords,
         }
