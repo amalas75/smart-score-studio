@@ -728,7 +728,117 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         err_body = he.read().decode("utf-8", errors="ignore")
         raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
 
+
+def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
+    """긴 악보 이미지를 오선(5줄) 위치 기준으로 2단씩 고해상도 분할합니다."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return [img_path]
+
+    img = cv2.imread(img_path)
+    if img is None:
+        return [img_path]
+
+    h, w = img.shape[:2]
+    # 세로가 가로보다 충분히 길지 않으면(1~2단 악보) 분할하지 않음
+    if h < w * 1.15:
+        return [img_path]
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    # 어두운 픽셀(오선 및 음표) 이진화
+    _, binary = cv2.threshold(gray, 190, 255, cv2.THRESH_BINARY_INV)
+    row_sums = np.sum(binary > 0, axis=1)
+
+    # 가로 폭의 35% 이상 채워진 행을 오선 후보로 검출
+    staff_rows = np.where(row_sums > w * 0.35)[0]
+    if len(staff_rows) < 5:
+        return [img_path]
+
+    # 인접한 오선 행들을 하나의 단(System) 범위로 그룹화 (오선 간격 고려 gap=45px)
+    systems = []
+    start = staff_rows[0]
+    prev = staff_rows[0]
+    for r in staff_rows[1:]:
+        if r - prev > 45:
+            systems.append((start, prev))
+            start = r
+        prev = r
+    systems.append((start, prev))
+
+    # 3단 이상일 때만 2단씩 묶어서 분할
+    if len(systems) <= 2:
+        return [img_path]
+
+    chunks = []
+    for idx in range(0, len(systems), 2):
+        group = systems[idx:idx + 2]
+        top_sys = group[0][0]
+        bot_sys = group[-1][1]
+
+        # 위쪽 단과의 중간 지점 또는 여유 마진 계산
+        if idx == 0:
+            y1 = max(0, top_sys - 70)
+        else:
+            prev_bot = systems[idx - 1][1]
+            y1 = max(0, (prev_bot + top_sys) // 2)
+
+        if idx + 2 >= len(systems):
+            y2 = min(h, bot_sys + 90)
+        else:
+            next_top = systems[idx + 2][0]
+            y2 = min(h, (bot_sys + next_top) // 2)
+
+        crop = img[y1:y2, :]
+        # 작은 악보도 오선 간격이 뭉개지지 않도록 가로 1800px 미만이면 선명하게 확대
+        ch, cw = crop.shape[:2]
+        if cw < 1800:
+            scale = 1800.0 / cw
+            crop = cv2.resize(crop, (1800, int(ch * scale)), interpolation=cv2.INTER_CUBIC)
+
+        chunk_path = os.path.join(work_dir, f"chunk_{idx // 2:02d}.png")
+        cv2.imwrite(chunk_path, crop)
+        chunks.append(chunk_path)
+
+    return chunks if chunks else [img_path]
+
+
+def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
+    """분할 인식된 여러 개의 MusicXML 문자열을 하나의 악보로 병합합니다."""
+    if len(xml_list) == 1:
+        return xml_list[0]
+
+    from music21 import converter, stream
+    merged_score = stream.Score()
+    merged_part = stream.Part()
+
+    for idx, xml_str in enumerate(xml_list):
+        tmp_xml = os.path.join(work_dir, f"part_{idx:02d}.musicxml")
+        with open(tmp_xml, "w", encoding="utf-8") as f:
+            f.write(xml_str)
+        parsed = converter.parse(tmp_xml)
+        src_part = parsed.parts[0] if parsed.parts else parsed
+        for el in src_part.getElementsByClass("Measure"):
+            merged_part.append(el)
+
+    merged_score.append(merged_part)
+    out_xml = os.path.join(work_dir, "merged_full.musicxml")
+    merged_score.write("musicxml", fp=out_xml)
+    with open(out_xml, "r", encoding="utf-8") as f:
+        return f.read()
+
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
+    # 원본 전체 이미지가 들어왔을 때만 단 단위 분할 수행 (이미 분할된 chunk는 재분할 방지)
+    if not os.path.basename(img_path).startswith("chunk_"):
+        chunks = split_score_into_chunks(img_path, work_dir)
+        if len(chunks) > 1:
+            xml_results = []
+            for idx, c_path in enumerate(chunks):
+                sub_dir = os.path.join(work_dir, f"sub_{idx:02d}")
+                os.makedirs(sub_dir, exist_ok=True)
+                xml_results.append(run_homr_on_image(c_path, sub_dir))
+            return merge_musicxml_list(xml_results, work_dir)
     worker_url = os.environ.get("OMR_WORKER_URL", "").strip()
     if worker_url:
         try:
