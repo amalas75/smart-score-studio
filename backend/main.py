@@ -699,7 +699,7 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
     worker_url = os.environ.get("OMR_WORKER_URL", "").strip().rstrip("/")
     if not worker_url:
         return None
-    import urllib.request, uuid
+    import urllib.request, urllib.error, uuid
     boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
     filename = os.path.basename(img_path)
     with open(img_path, "rb") as f:
@@ -728,6 +728,9 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
             if delegated:
                 return delegated
             raise RuntimeError("OMR 워커가 빈 XML을 반환했습니다.")
+        except urllib.error.HTTPError as he:
+            err_body = he.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"OMR 워커({worker_url}) HTTP {he.code} 오류: {err_body}")
         except Exception as e:
             raise RuntimeError(f"OMR 워커({worker_url}) 연결 실패: {e}")
     env = os.environ.copy()
