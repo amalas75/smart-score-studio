@@ -883,6 +883,15 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
         encoding="utf-8",
         errors="replace",
     )
+        stem = os.path.splitext(os.path.basename(img_path))[0]
+        candidates = [
+            os.path.join(work_dir, f"{stem}.musicxml"),
+            os.path.join(os.path.dirname(img_path), f"{stem}.musicxml"),
+        ] + [os.path.join(work_dir, f) for f in os.listdir(work_dir) if f.endswith((".musicxml", ".xml"))]
+        for c in candidates:
+            if os.path.exists(c):
+                with open(c, "r", encoding="utf-8") as xf:
+                    return xf.read()
 
     xml_files = sorted(Path(work_dir).glob("*.musicxml")) + sorted(Path(work_dir).glob("*.xml"))
     if not xml_files:
