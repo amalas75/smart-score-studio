@@ -1,0 +1,11 @@
+{
+  "name": "Smart Score Studio",
+  "postStartCommand": "bash /workspaces/smart-score-studio/.devcontainer/start-backend.sh",
+  "portsAttributes": {
+    "8000": {
+      "label": "OMR Backend",
+      "visibility": "public",
+      "onAutoForward": "silent"
+    }
+  }
+}
