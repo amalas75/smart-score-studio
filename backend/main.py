@@ -729,51 +729,53 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
 
 
-def enhance_score_image(img):
-    """작은 악보 이미지를 초고해상도(가로 2600px 이상)로 확대하고 선명화하여 도돌이표·점음표 인식을 극대화합니다."""
-    import cv2
+def enhance_score_image(pil_img):
+    """PIL + numpy만으로 작은 악보를 가로 2600px 이상으로 선명하게 확대·복원합니다."""
+    from PIL import Image, ImageFilter, ImageOps
     import numpy as np
 
-    h, w = img.shape[:2]
+    w, h = pil_img.size
     target_w = 2600
     if w < target_w:
         scale = target_w / float(w)
-        img = cv2.resize(img, (target_w, int(h * scale)), interpolation=cv2.INTER_LANCZOS4)
+        pil_img = pil_img.resize((target_w, int(h * scale)), Image.Resampling.LANCZOS)
 
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray = pil_img.convert("L")
     # 언샤프 마스크로 흐릿한 도돌이 점(:)과 16분음표 꼬리 선명화
-    blur = cv2.GaussianBlur(gray, (0, 0), 2.0)
-    sharp = cv2.addWeighted(gray, 1.6, blur, -0.6, 0)
+    sharp = gray.filter(ImageFilter.UnsharpMask(radius=2.0, percent=160, threshold=3))
     # 배경 노이즈 제거 및 선명한 흑백 대비 복원
-    _, clean = cv2.threshold(sharp, 210, 255, cv2.THRESH_TRUNC)
-    clean = cv2.normalize(clean, None, 0, 255, cv2.NORM_MINMAX)
-    return cv2.cvtColor(clean, cv2.COLOR_GRAY2BGR)
+    sharp = ImageOps.autocontrast(sharp, cutoff=2)
+    arr = np.array(sharp)
+    arr = np.where(arr > 215, 255, arr).astype(np.uint8)
+    return Image.fromarray(arr).convert("RGB")
 
 
 def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
     """긴 악보를 오선(5줄) 기준으로 2단씩 분할하고 각 조각을 초고해상도로 선명화합니다."""
-    import cv2
+    from PIL import Image
     import numpy as np
 
-    img = cv2.imread(img_path)
-    if img is None:
+    try:
+        pil_img = Image.open(img_path).convert("RGB")
+    except Exception:
         return [img_path]
 
-    h, w = img.shape[:2]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    _, binary = cv2.threshold(gray, 190, 255, cv2.THRESH_BINARY_INV)
-    row_sums = np.sum(binary > 0, axis=1)
+    w, h = pil_img.size
+    gray_arr = np.array(pil_img.convert("L"))
+    binary = gray_arr < 190
+    row_sums = np.sum(binary, axis=1)
 
     staff_rows = np.where(row_sums > w * 0.35)[0]
     if len(staff_rows) < 5 or h < w * 1.15:
-        enhanced = enhance_score_image(img)
+        enhanced = enhance_score_image(pil_img)
         out_p = os.path.join(work_dir, "chunk_00.png")
-        cv2.imwrite(out_p, enhanced)
+        enhanced.save(out_p)
         return [out_p]
 
     systems = []
-    start_r = prev_r = staff_rows[0]
+    start_r = prev_r = int(staff_rows[0])
     for r in staff_rows[1:]:
+        r = int(r)
         if r - prev_r > max(30, int(h * 0.025)):
             systems.append((start_r, prev_r))
             start_r = r
@@ -781,9 +783,9 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
     systems.append((start_r, prev_r))
 
     if len(systems) <= 2:
-        enhanced = enhance_score_image(img)
+        enhanced = enhance_score_image(pil_img)
         out_p = os.path.join(work_dir, "chunk_00.png")
-        cv2.imwrite(out_p, enhanced)
+        enhanced.save(out_p)
         return [out_p]
 
     chunks = []
@@ -795,9 +797,9 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
         y1 = max(0, top_sys - 95) if idx == 0 else max(0, (systems[idx - 1][1] + top_sys) // 2)
         y2 = min(h, bot_sys + 110) if idx + 2 >= len(systems) else min(h, (bot_sys + systems[idx + 2][0]) // 2)
 
-        crop = enhance_score_image(img[y1:y2, :])
+        crop = enhance_score_image(pil_img.crop((0, y1, w, y2)))
         chunk_path = os.path.join(work_dir, f"chunk_{idx // 2:02d}.png")
-        cv2.imwrite(chunk_path, crop)
+        crop.save(chunk_path)
         chunks.append(chunk_path)
 
     return chunks if chunks else [img_path]
