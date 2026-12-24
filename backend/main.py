@@ -860,7 +860,7 @@ def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
                 for sub in list(child):
                     if sub.tag.split("}")[-1] == "ending":
                         child.remove(sub)
-    return ET.tostring(root, encoding="unicode")
+    return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
 
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
     # 원본 전체 이미지가 들어왔을 때만 단 단위 분할 수행 (이미 분할된 chunk는 재분할 방지)
