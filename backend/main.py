@@ -909,7 +909,9 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
         if not voltas:
             return xml_str
 
-        # 도돌이표(backward repeat)가 있는 마디 번호가 존재하면, 볼타는 그 주변(+-6마디 이내)만 유효
+        root = ET.fromstring(xml_str)
+
+        # 도돌이표(backward repeat)가 있는 마디 번호가 존재하면, 볼타는 그 주변(+5마디 이내)만 유효
         repeat_m_nums = []
         for m in root.iter():
             if m.tag.split("}")[-1] == "measure":
@@ -923,8 +925,6 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
             voltas = [v for v in voltas if v["m_start"] <= max_rep + 5]
         if not voltas:
             return xml_str
-
-        root = ET.fromstring(xml_str)
         measures_by_num = {}
         for m in root.iter():
             if m.tag.split("}")[-1] == "measure":
