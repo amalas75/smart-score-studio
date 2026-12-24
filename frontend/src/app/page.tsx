@@ -279,6 +279,24 @@ export default function MusicStudio() {
           .split(",")
           .map((n) => Number(n.trim()));
         if (!endingNums.includes(pass)) {
+          // 현재 pass(예: 2번 볼타)에 해당하는 다음 ending[type="start"] 마디가 있으면 그 위치로 즉시 점프
+          let nextPassIdx = -1;
+          for (let j = i + 1; j < measures.length; j++) {
+            const nextStart = measures[j].querySelector('barline ending[type="start"]');
+            if (nextStart) {
+              const nextNums = (nextStart.getAttribute("number") || "1")
+                .split(",")
+                .map((n) => Number(n.trim()));
+              if (nextNums.includes(pass)) {
+                nextPassIdx = j;
+                break;
+              }
+            }
+          }
+          if (nextPassIdx !== -1) {
+            i = nextPassIdx;
+            continue;
+          }
           while (i < measures.length) {
             const endStop = measures[i].querySelector(
               'barline ending[type="stop"], barline ending[type="discontinue"]'

@@ -921,6 +921,14 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
         if not voltas:
             return xml_str
 
+        # 기존 ending 태그가 있다면 중복 방지를 위해 정리
+        for bl in root.iter():
+            if bl.tag.split("}")[-1] == "barline":
+                for ch in list(bl):
+                    if ch.tag.split("}")[-1] == "ending":
+                        bl.remove(ch)
+
+        used_measures = set()
         for v_idx, v in enumerate(voltas[:2], start=1):
             s_i = v["sys_idx"]
             if s_i >= len(xml_systems) or not xml_systems[s_i]:
@@ -930,6 +938,9 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
             x_r = max(0.0, min(0.99, (v["x_ratio"] - 0.08) / 0.88))
             m_offset = min(len(sys_measures) - 1, int(x_r * len(sys_measures)))
             target_m = sys_measures[m_offset]
+            if id(target_m) in used_measures:
+                continue
+            used_measures.add(id(target_m))
             end_type = "stop" if v_idx == 1 else "discontinue"
 
             # 1) 마디 맨 앞(location="left")에서 볼타 시작
