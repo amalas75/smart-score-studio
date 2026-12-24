@@ -1712,6 +1712,64 @@ async def process_score(
         display_xml = score_to_xml_string(s, measures_per_line=4)
         audio_xml = display_xml
 
+    def preserve_barlines_from_source(target_xml: str, source_xml: str) -> str:
+        import copy
+        import xml.etree.ElementTree as ET
+        try:
+            src_root = ET.fromstring(source_xml)
+            tgt_root = ET.fromstring(target_xml)
+            src_part = next((el for el in src_root.iter() if el.tag.split("}")[-1] == "part"), None)
+            if src_part is None:
+                return target_xml
+
+            # 원본 XML 마디 인덱스(0-based)별 repeat/ending이 포함된 barline 수집
+            src_barlines = {}
+            src_measures = [m for m in list(src_part) if m.tag.split("}")[-1] == "measure"]
+            for idx, m in enumerate(src_measures):
+                bls = []
+                for child in list(m):
+                    if child.tag.split("}")[-1] == "barline":
+                        has_rep_or_end = any(
+                            sub.tag.split("}")[-1] in ("repeat", "ending") for sub in child.iter()
+                        )
+                        if has_rep_or_end:
+                            bls.append(copy.deepcopy(child))
+                if bls:
+                    src_barlines[idx] = bls
+
+            if not src_barlines:
+                return target_xml
+
+            tgt_parts = [el for el in tgt_root.iter() if el.tag.split("}")[-1] == "part"]
+            for p_idx, part in enumerate(tgt_parts):
+                tgt_measures = [m for m in list(part) if m.tag.split("}")[-1] == "measure"]
+                for m_idx, bls in src_barlines.items():
+                    if m_idx >= len(tgt_measures):
+                        continue
+                    tm = tgt_measures[m_idx]
+                    # 기존 중복 barline 제거 후 원본 barline 복원
+                    for old_bl in [c for c in list(tm) if c.tag.split("}")[-1] == "barline"]:
+                        tm.remove(old_bl)
+                    for bl in bls:
+                        bl_copy = copy.deepcopy(bl)
+                        # 1·2번 볼타 괄호(ending)는 맨 위 파트(Soprano)에만 표시하고, 도돌이표(repeat)는 모든 파트에 유지
+                        if p_idx > 0:
+                            for sub in list(bl_copy):
+                                if sub.tag.split("}")[-1] == "ending":
+                                    bl_copy.remove(sub)
+                        if len(list(bl_copy)) > 0:
+                            if bl_copy.get("location") == "left":
+                                tm.insert(0, bl_copy)
+                            else:
+                                tm.append(bl_copy)
+
+            return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(tgt_root, encoding="unicode")
+        except Exception:
+            return target_xml
+
+    display_xml = preserve_barlines_from_source(display_xml, xml_data)
+    audio_xml = preserve_barlines_from_source(audio_xml, xml_data)
+
     return {
         "xml": display_xml,
         "audio_xml": audio_xml,
