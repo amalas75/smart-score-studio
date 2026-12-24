@@ -428,17 +428,18 @@ export default function MusicStudio() {
     const measureLocalBeatOffsets: number[][] = [];
     let rawCursorCount = 0;
 
-    renderedParts.forEach((pEl, pIdx) => {
-      let divisions = 1;
-      const firstDivEl = pEl.getElementsByTagName("divisions")[0];
-      if (firstDivEl && firstDivEl.textContent) {
-        divisions = Math.max(1, parseInt(firstDivEl.textContent, 10));
-      }
+    const unionLocalBeatsPerMeasure: Set<number>[] = renderedMeasures.map(() => new Set<number>());
 
-      if (pIdx === 0) {
+      renderedParts.forEach((pEl) => {
+        let divisions = 1;
+        const firstDivEl = pEl.getElementsByTagName("divisions")[0];
+        if (firstDivEl && firstDivEl.textContent) {
+          divisions = Math.max(1, parseInt(firstDivEl.textContent, 10));
+        }
+
         Array.from(pEl.getElementsByTagName("measure")).forEach((mEl, mIdx) => {
-          measureStartCursorIdx[mIdx] = rawCursorCount;
-          const localBeats = new Set<number>();
+          if (mIdx >= unionLocalBeatsPerMeasure.length) return;
+          const localBeats = unionLocalBeatsPerMeasure[mIdx];
           let mBeat = 0;
 
           const divEl = mEl.getElementsByTagName("divisions")[0];
@@ -463,15 +464,17 @@ export default function MusicStudio() {
               }
             }
           });
-
-          const sortedLocal = Array.from(localBeats).sort((a, b) => a - b);
-          measureLocalBeatOffsets[mIdx] = sortedLocal;
-          rawCursorCount += sortedLocal.length;
         });
-      }
-    });
+      });
 
-    const visualBeatToCursorIdx = new Map<number, number>();
+      unionLocalBeatsPerMeasure.forEach((localSet, mIdx) => {
+        measureStartCursorIdx[mIdx] = rawCursorCount;
+        const sortedLocal = Array.from(localSet).sort((a, b) => a - b);
+        measureLocalBeatOffsets[mIdx] = sortedLocal;
+        rawCursorCount += sortedLocal.length;
+      });
+
+      const visualBeatToCursorIdx = new Map<number, number>();
     const visualOrder = getUnrolledMeasureOrder(renderedMeasures);
     let accumulatedVisualBeat = 0;
 
