@@ -696,12 +696,14 @@ async def get_sample_score():
 
 
 def delegate_omr_to_worker(img_path: str) -> str | None:
-    worker_url = os.environ.get("OMR_WORKER_URL", "").strip().rstrip("/")
+    worker_url = os.environ.get("OMR_WORKER_URL", "").strip().strip("[]()").rstrip("/")
     if not worker_url:
         return None
-    import urllib.request, urllib.error, uuid
+    import urllib.request, urllib.error, uuid, json
     boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
-    filename = os.path.basename(img_path)
+    filename = os.path.basename(img_path) or "upload.png"
+    if "." not in filename:
+        filename += ".png"
     with open(img_path, "rb") as f:
         file_bytes = f.read()
     body = (
@@ -715,10 +717,13 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        import json
-        data = json.loads(resp.read().decode("utf-8"))
-        return data.get("xml")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("xml")
+    except urllib.error.HTTPError as he:
+        err_body = he.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
 
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
     worker_url = os.environ.get("OMR_WORKER_URL", "").strip()
