@@ -733,7 +733,7 @@ export default function MusicStudio() {
         const cy = cRect.top + cRect.height / 2;
         const dy = Math.abs(cy - clientY);
         const dx = Math.abs(cx - clientX);
-        const dist = dy * 4.0 + dx;
+        const dist = dy * 25.0 + dx;
         if (dist < bestDist) {
           bestDist = dist;
           bestVisualIdx = vIdx;
@@ -751,7 +751,7 @@ export default function MusicStudio() {
       }
     }
 
-    let targetStepIdx = steps.findIndex((s) => s.visualStepIndex === bestVisualIdx);
+    let targetStepIdx = steps.findIndex((s) => s.moveCursor && s.visualStepIndex === bestVisualIdx);
     if (targetStepIdx < 0) targetStepIdx = 0;
 
     timelineRef.current = steps;
