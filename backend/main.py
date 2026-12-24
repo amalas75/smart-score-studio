@@ -761,6 +761,7 @@ def _detect_true_staves(ink):
 def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
     """
     1) 제목 제거 -> 2) 작사·작곡자 제거 -> 3) 가사 제거 -> 4) 기타코드 제거(┌1. / ┌2. 볼타 괄호만 보존)
+    검출된 볼타는 (sys_idx, x_ratio)로 반환해 실제 MusicXML 줄바꿈 마디 번호와 1:1 매핑합니다.
     """
     from PIL import Image
     import numpy as np
@@ -785,7 +786,6 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
         ink[0:header_cut_y, :] = False
 
     detected_voltas = []
-    cum_measures = 0
 
     for idx, (s_top, s_bot) in enumerate(systems):
         sh = max(20, s_bot - s_top)
@@ -795,22 +795,6 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 
         band_top = max(header_cut_y, prev_bot + int(sh * 0.45)) if idx > 0 else header_cut_y
         band_bot = min(h, (s_bot + next_top) // 2) if idx + 1 < len(systems) else min(h, s_bot + int(sh * 1.8))
-
-        # 해당 단의 내부 세로줄(barline) 위치 검출
-        col_ink = np.sum(ink[s_top:s_bot + 1, :], axis=0)
-        bar_cols = np.where(col_ink >= sh * 0.85)[0]
-        bar_xs = []
-        if len(bar_cols) > 0:
-            bs = bp = int(bar_cols[0])
-            for bx in bar_cols[1:]:
-                bx = int(bx)
-                if bx - bp > 10:
-                    bar_xs.append((bs + bp) // 2)
-                    bs = bx
-                bp = bx
-            bar_xs.append((bs + bp) // 2)
-        internal_bars = [bx for bx in bar_xs if bx > w * 0.12]
-        measures_in_sys = max(1, len(internal_bars))
 
         # 3단계: 가사 제거
         lyric_start_y = min(band_bot, s_bot + int(sh * 0.62))
@@ -852,13 +836,10 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                 comp_w = max_x - min_x + 1
                 comp_h = max_y - min_y + 1
 
-                # 볼타 괄호(┌──): 가로 0.75*sh 이상, 높이 3px~0.8*sh, 맨 위 수평선 65% 이상, 오른쪽 끝 음표 기둥 없음
                 if comp_w >= int(sh * 0.65) and 3 <= comp_h <= int(sh * 0.85):
-                    top_bar_xs = len(set(px for py, px in comp if py <= min_y + 2))
-                    # 16분음표 이중 빔(♬)은 괄호와 달리 가로선 바로 아래에도 또 다른 긴 가로선이 겹쳐 있음
-                    # 16분음표 이중빔은 덩어리 전체 잉크 밀도가 매우 높고(55% 초과), 볼타 괄호(┌──)는 선이 얇아 잉크 밀도가 낮음(45% 미만)
+                    top_bar_xs = len(set(px for py, px in comp if py <= min_y + 3))
                     ink_density = len(comp) / float(max(1, comp_w * comp_h))
-                    right_leg_pixels = sum(1 for py, px in comp if px >= max_x - 3 and py > min_y + 2)
+                    right_leg_pixels = sum(1 for py, px in comp if px >= max_x - 3 and py > min_y + 3)
                     if top_bar_xs >= comp_w * 0.65 and ink_density < 0.48 and right_leg_pixels <= 3:
                         for py, px in comp:
                             keep_zone[py, px] = True
@@ -868,14 +849,9 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                         num_y2 = min(zh, min_y + int(sh * 0.75))
                         keep_zone[num_y1:num_y2, num_x1:num_x2] = True
 
-                        m_start_in_sys = 0
-                        for b_idx, bx in enumerate(internal_bars[:-1]):
-                            if min_x > bx - 15:
-                                m_start_in_sys = b_idx + 1
-
                         cand = {
                             "sys_idx": idx,
-                            "m_start": cum_measures + m_start_in_sys + 1,
+                            "x_ratio": round(min_x / float(max(1, w)), 3),
                             "width": comp_w,
                         }
                         if sys_volta is None or cand["width"] > sys_volta["width"]:
@@ -887,7 +863,6 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 
         if sys_volta is not None:
             detected_voltas.append(sys_volta)
-        cum_measures += measures_in_sys
 
     out_img = Image.fromarray(cleaned)
     return (out_img, detected_voltas) if return_voltas else out_img
@@ -895,8 +870,8 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 
 def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
     """
-    볼타 괄호(1·2번)는 시작 마디 1마디 길이로 열고 그 마디 끝에서 즉시 닫습니다.
-    OSMD가 1마디 안에서 정확히 꺾어서 닫도록 end-length와 bar-style을 명시합니다.
+    검출된 볼타(sys_idx, x_ratio)를 실제 MusicXML의 줄바꿈(<print new-system="yes"/>) 단 구조에 매핑해
+    정확한 시작 마디에서 1마디 길이로 열고 닫습니다.
     """
     if not scan_img_path:
         return xml_str
@@ -911,35 +886,51 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
             return xml_str
 
         root = ET.fromstring(xml_str)
+        part = None
+        for el in root.iter():
+            if el.tag.split("}")[-1] == "part":
+                part = el
+                break
+        if part is None:
+            return xml_str
 
-        # 도돌이표(backward repeat)가 있는 마디 번호가 존재하면, 볼타는 그 주변(+5마디 이내)만 유효
-        repeat_m_nums = []
-        for m in root.iter():
-            if m.tag.split("}")[-1] == "measure":
+        # MusicXML의 <print new-system="yes"/> 기준으로 단별 마디 목록 구성
+        xml_systems = [[]]
+        for m in list(part):
+            if m.tag.split("}")[-1] != "measure":
+                continue
+            has_new_sys = False
+            for child in list(m):
+                if child.tag.split("}")[-1] == "print" and child.get("new-system") == "yes":
+                    has_new_sys = True
+                    break
+            if has_new_sys and xml_systems[-1]:
+                xml_systems.append([])
+            xml_systems[-1].append(m)
+
+        # 도돌이표(repeat)가 있는 단 주변만 허용
+        rep_sys_indices = []
+        for s_i, m_list in enumerate(xml_systems):
+            for m in m_list:
                 for el in m.iter():
                     if el.tag.split("}")[-1] == "repeat":
-                        ns = m.get("number")
-                        if ns and ns.isdigit():
-                            repeat_m_nums.append(int(ns))
-        if repeat_m_nums:
-            max_rep = max(repeat_m_nums)
-            voltas = [v for v in voltas if v["m_start"] <= max_rep + 5]
+                        rep_sys_indices.append(s_i)
+        if rep_sys_indices:
+            max_rep_sys = max(rep_sys_indices)
+            voltas = [v for v in voltas if v["sys_idx"] <= max_rep_sys + 1]
         if not voltas:
             return xml_str
-        measures_by_num = {}
-        for m in root.iter():
-            if m.tag.split("}")[-1] == "measure":
-                num_str = m.get("number")
-                if num_str and num_str.isdigit():
-                    measures_by_num[int(num_str)] = m
 
         for v_idx, v in enumerate(voltas[:2], start=1):
-            m_num = v["m_start"]
-            end_type = "stop" if v_idx == 1 else "discontinue"
-
-            target_m = measures_by_num.get(m_num)
-            if target_m is None:
+            s_i = v["sys_idx"]
+            if s_i >= len(xml_systems) or not xml_systems[s_i]:
                 continue
+            sys_measures = xml_systems[s_i]
+            # x_ratio(0.0~1.0)를 해당 단의 마디 인덱스로 변환 (왼쪽 끝이면 0번째 마디)
+            x_r = max(0.0, min(0.99, (v["x_ratio"] - 0.08) / 0.88))
+            m_offset = min(len(sys_measures) - 1, int(x_r * len(sys_measures)))
+            target_m = sys_measures[m_offset]
+            end_type = "stop" if v_idx == 1 else "discontinue"
 
             # 1) 마디 맨 앞(location="left")에서 볼타 시작
             left_bl = None
@@ -956,7 +947,7 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
                 "end-length": "15",
             }))
 
-            # 2) 같은 마디 맨 끝(location="right")에서 볼타 즉시 종료
+            # 2) 같은 마디 맨 끝(location="right")에서 볼타 즉시 종료 (1마디 고정)
             right_bl = None
             for child in list(target_m):
                 if child.tag.split("}")[-1] == "barline" and child.get("location") == "right":
