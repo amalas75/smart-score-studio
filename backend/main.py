@@ -797,6 +797,28 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
             scale = 1800.0 / cw
             crop = cv2.resize(crop, (1800, int(ch * scale)), interpolation=cv2.INTER_CUBIC)
 
+        # 각 단(System)의 오선 5줄 위아래 여백만 남기고 코드/가사 영역 마스킹
+        c_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        _, c_bin = cv2.threshold(c_gray, 190, 255, cv2.THRESH_BINARY_INV)
+        c_sums = np.sum(c_bin > 0, axis=1)
+        s_rows = np.where(c_sums > cw * 0.35)[0]
+        if len(s_rows) >= 5:
+            # 조각 내 오선 범위 탐지
+            sub_sys = []
+            st = pr = s_rows[0]
+            for r in s_rows[1:]:
+                if r - pr > 45:
+                    sub_sys.append((st, pr))
+                    st = r
+                pr = r
+            sub_sys.append((st, pr))
+            keep_mask = np.zeros(ch, dtype=bool)
+            for s_top, s_bot in sub_sys:
+                staff_h = max(25, s_bot - s_top)
+                margin = int(staff_h * 0.65)
+                keep_mask[max(0, s_top - margin):min(ch, s_bot + margin)] = True
+            crop[~keep_mask] = 255
+
         chunk_path = os.path.join(work_dir, f"chunk_{idx // 2:02d}.png")
         cv2.imwrite(chunk_path, crop)
         chunks.append(chunk_path)
@@ -825,8 +847,20 @@ def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
     merged_score.append(merged_part)
     out_xml = os.path.join(work_dir, "merged_full.musicxml")
     merged_score.write("musicxml", fp=out_xml)
-    with open(out_xml, "r", encoding="utf-8") as f:
-        return f.read()
+    import xml.etree.ElementTree as ET
+    tree = ET.parse(out_xml)
+    root = tree.getroot()
+    for elem in root.iter():
+        for child in list(elem):
+            tag = child.tag.split("}")[-1]
+            if tag == "clef-octave-change":
+                elem.remove(child)
+            elif tag == "barline":
+                # 1·2번 볼타 괄호(ending) 오인식 제거
+                for sub in list(child):
+                    if sub.tag.split("}")[-1] == "ending":
+                        child.remove(sub)
+    return ET.tostring(root, encoding="unicode")
 
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
     # 원본 전체 이미지가 들어왔을 때만 단 단위 분할 수행 (이미 분할된 chunk는 재분할 방지)
