@@ -359,7 +359,9 @@ export default function MusicStudio() {
         divisions = Math.max(1, parseInt(firstDivEl.textContent, 10));
       }
 
-      const measureOrder = getUnrolledMeasureOrder(measures);
+      const masterPartMeasures = parts[0] ? Array.from(parts[0].getElementsByTagName("measure")) : [];
+        const masterMeasureOrder = getUnrolledMeasureOrder(masterPartMeasures);
+        const measureOrder = masterMeasureOrder.length > 0 ? masterMeasureOrder.filter((idx) => idx < measures.length) : getUnrolledMeasureOrder(measures);
 
       measureOrder.forEach((mIdx) => {
         const mEl = measures[mIdx];
