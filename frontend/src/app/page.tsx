@@ -136,6 +136,8 @@ interface TimelineStep {
   notes: { pitchStr: string; durationSec: number }[];
   moveCursor: boolean;
   visualStepIndex: number;
+  measureIdx: number;
+  localBeat: number;
 }
 
 export default function MusicStudio() {
@@ -474,7 +476,7 @@ export default function MusicStudio() {
         rawCursorCount += sortedLocal.length;
       });
 
-      const visualBeatToCursorIdx = new Map<number, number>();
+      const visualBeatToCursorIdx = new Map<number, { cursorIdx: number; measureIdx: number; localBeat: number }>();
     const visualOrder = getUnrolledMeasureOrder(renderedMeasures);
     let accumulatedVisualBeat = 0;
 
@@ -497,7 +499,7 @@ export default function MusicStudio() {
       const offsets = measureLocalBeatOffsets[mIdx] ?? [];
       offsets.forEach((off, localIdx) => {
         const globalBeat = Math.round((accumulatedVisualBeat + off) * 1000) / 1000;
-        visualBeatToCursorIdx.set(globalBeat, baseCursor + localIdx);
+        visualBeatToCursorIdx.set(globalBeat, { cursorIdx: baseCursor + localIdx, measureIdx: mIdx, localBeat: off });
       });
 
       let mTotalBeat = 0;
@@ -535,7 +537,7 @@ export default function MusicStudio() {
           durationSec: Math.max(0.08, (ev.endBeat - ev.startBeat) * secondsPerBeat),
         }));
 
-      let matchedCursorIdx: number | undefined = undefined;
+      let matchedCursorIdx: { cursorIdx: number; measureIdx: number; localBeat: number } | undefined = undefined;
       for (const [vBeat, cIdx] of visualBeatToCursorIdx.entries()) {
         if (Math.abs(vBeat - bStart) < 0.005) {
           matchedCursorIdx = cIdx;
@@ -548,7 +550,9 @@ export default function MusicStudio() {
           timeSec: bStart * secondsPerBeat,
           notes: startingNotes,
           moveCursor: matchedCursorIdx !== undefined,
-          visualStepIndex: matchedCursorIdx ?? 0,
+          visualStepIndex: matchedCursorIdx?.cursorIdx ?? 0,
+          measureIdx: matchedCursorIdx?.measureIdx ?? -1,
+          localBeat: matchedCursorIdx?.localBeat ?? 0,
         });
       }
     });
@@ -753,7 +757,7 @@ export default function MusicStudio() {
     }
     osmd.FollowCursor = prevFollow;
 
-    let targetStepIdx = steps.findIndex((s) => s.moveCursor && s.visualStepIndex === bestVisualIdx);
+    const iterAny = cursor.Iterator as unknown as { CurrentMeasureIndex?: number; CurrentVoiceEntries?: { Timestamp?: { RealValue?: number } }[] }; const clickedMeasureIdx = typeof iterAny.CurrentMeasureIndex === "number" ? iterAny.CurrentMeasureIndex : -1; const rawRel = iterAny.CurrentVoiceEntries?.[0]?.Timestamp?.RealValue; const clickedLocalBeat = typeof rawRel === "number" ? Math.round(rawRel * 4 * 1000) / 1000 : -1; let targetStepIdx = -1; if (clickedMeasureIdx >= 0 && clickedLocalBeat >= 0) { let bestDiff = Infinity; steps.forEach((st, idx) => { if (st.moveCursor && st.measureIdx === clickedMeasureIdx) { const d = Math.abs(st.localBeat - clickedLocalBeat); if (d < bestDiff) { bestDiff = d; targetStepIdx = idx; } } }); } if (targetStepIdx < 0) targetStepIdx = steps.findIndex((st) => st.moveCursor && st.visualStepIndex === bestVisualIdx);
     if (targetStepIdx < 0) targetStepIdx = 0;
 
     timelineRef.current = steps;
