@@ -1803,3 +1803,7 @@ async def export_midi(xml_data: str = Form(...), bpm: int = Form(100)):
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"MIDI 변환 오류: {str(e)}")
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
