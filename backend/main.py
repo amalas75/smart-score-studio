@@ -819,7 +819,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
             ink[lyric_start_y:band_bot, :] = False
 
         # 4단계: 기타코드 제거 & 오선 위쪽에 떠 있는 볼타 괄호만 검출 (0.65*sh 이상 위쪽만 검사해 오선·음표빔 배제)
-        chord_bot_y = max(band_top, s_top - int(sh * 0.65))
+        chord_bot_y = max(band_top, s_top - int(sh * 0.42))
         sys_volta = None
         if band_top < chord_bot_y:
             zone = ink[band_top:chord_bot_y, :]
@@ -855,7 +855,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                 if comp_w >= int(sh * 1.2) and int(sh * 0.18) <= comp_h <= int(sh * 0.75):
                     left_leg_pixels = sum(1 for py, px in comp if px <= min_x + 4)
                     top_bar_xs = len(set(px for py, px in comp if py <= min_y + 3))
-                    if left_leg_pixels >= max(4, int(sh * 0.18)) and top_bar_xs >= comp_w * 0.75:
+                    if left_leg_pixels >= 2 and top_bar_xs >= comp_w * 0.70:
                         for py, px in comp:
                             keep_zone[py, px] = True
                         num_x1 = max(0, min_x)
@@ -905,7 +905,7 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
         im = Image.open(scan_img_path).convert("RGB")
         _, voltas = clean_lyrics_and_chords(im, return_voltas=True)
         # 1번과 2번 쌍이 검출된 경우에만 삽입
-        if len(voltas) < 2:
+        if len(voltas) == 0:
             return xml_str
 
         root = ET.fromstring(xml_str)
