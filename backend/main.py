@@ -729,11 +729,12 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
 
 
-def clean_lyrics_and_chords(pil_img):
+def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
     """
     1단계: 오선 아래쪽 가사 영역 전체 제거
-    2단계: 오선 위쪽에서 기타코드 글자 덩어리만 선별 제거하고 1·2번 볼타(Volta) 괄호 수평선은 보존
-    3단계: 순수 악보(오선·음표·도돌이표·볼타 괄호)만 반환
+    2단계: 오선 위쪽에서 기타코드 글자(A~G, m, b, #, /, 7 등)는 모두 제거하고,
+          가로로 긴 1·2번 볼타(Volta) 괄호 수평선과 1·2 숫자만 보존
+    3단계: 보존된 볼타 괄호의 정확한 (단 번호, 시작 X비율, 끝 X비율) 좌표를 추출
     """
     from PIL import Image
     import numpy as np
@@ -743,11 +744,10 @@ def clean_lyrics_and_chords(pil_img):
     h, w = gray.shape
     ink = gray < 185
 
-    # 오선(5줄) 행 탐지
     row_sums = np.sum(ink, axis=1)
     staff_rows = np.where(row_sums > w * 0.35)[0]
     if len(staff_rows) < 5:
-        return pil_img
+        return (pil_img, []) if return_voltas else pil_img
 
     systems = []
     st = pr = int(staff_rows[0])
@@ -760,32 +760,30 @@ def clean_lyrics_and_chords(pil_img):
     systems.append((st, pr))
 
     cleaned = rgb.copy()
+    detected_voltas = []
 
     for idx, (s_top, s_bot) in enumerate(systems):
         sh = max(20, s_bot - s_top)
 
-        # 단(System)의 상하 경계 계산
         prev_bot = systems[idx - 1][1] if idx > 0 else 0
         next_top = systems[idx + 1][0] if idx + 1 < len(systems) else h
 
         band_top = max(0, (prev_bot + s_top) // 2) if idx > 0 else max(0, s_top - int(sh * 1.8))
         band_bot = min(h, (s_bot + next_top) // 2) if idx + 1 < len(systems) else min(h, s_bot + int(sh * 1.8))
 
-        # [1단계: 가사 제거] 오선 맨 아랫줄 + 낮은 덧줄 여유(0.62 * sh) 아래는 전부 가사이므로 흰색 마스킹
+        # [1단계: 가사 제거] 오선 아래쪽 가사 텍스트 전부 제거
         lyric_start_y = min(band_bot, s_bot + int(sh * 0.62))
         if lyric_start_y < band_bot:
             cleaned[lyric_start_y:band_bot, :] = 255
 
-        # [2단계: 기타코드 제거 & 1·2번 볼타 괄호 보존]
-        # 오선 위 덧줄 여유(0.52 * sh)보다 더 위쪽 영역(chord_zone)에서 글자(코드)만 지우고 가로 긴 볼타 괄호는 남김
-        chord_bot_y = max(band_top, s_top - int(sh * 0.52))
+        # [2단계: 기타코드 제거 & 볼타 괄호 보존]
+        chord_bot_y = max(band_top, s_top - int(sh * 0.45))
         if band_top < chord_bot_y:
             zone = ink[band_top:chord_bot_y, :]
             zh, zw = zone.shape
             visited = np.zeros((zh, zw), dtype=bool)
             keep_zone = np.zeros((zh, zw), dtype=bool)
 
-            # 8방향 연결 요소(Connected Components) 탐색으로 볼타 괄호 수평선 식별
             ys, xs = np.where(zone)
             for sy, sx in zip(ys, xs):
                 if visited[sy, sx]:
@@ -810,24 +808,75 @@ def clean_lyrics_and_chords(pil_img):
 
                 comp_w = max_x - min_x + 1
                 comp_h = max_y - min_y + 1
-                # 볼타(1·2번) 괄호는 가로로 길쭉한 직선(폭이 오선 높이의 1.25배 이상)이므로 보존
+                # 볼타(1·2번) 괄호는 가로폭이 오선 높이의 1.25배 이상인 수평 직선
                 if comp_w >= int(sh * 1.25) and comp_h <= int(sh * 0.75):
                     for py, px in comp:
                         keep_zone[py, px] = True
-                    # 볼타 괄호 왼쪽 시작부 바로 안쪽의 작은 '1.' / '2.' 숫자 영역도 함께 보존
+                    # 괄호 왼쪽 시작 안쪽의 '1.' / '2.' 숫자 보존
                     num_x1 = max(0, min_x)
                     num_x2 = min(zw, min_x + int(sh * 0.85))
                     num_y1 = max(0, min_y)
                     num_y2 = min(zh, min_y + int(sh * 0.75))
                     keep_zone[num_y1:num_y2, num_x1:num_x2] = True
 
-            # 볼타 괄호로 판별되지 않은 나머지 픽셀(기타코드 글자·숫자·슬래시)만 흰색으로 지움
-            remove_mask = ~keep_zone
+                    detected_voltas.append({
+                        "sys_idx": idx,
+                        "num_systems": len(systems),
+                        "x_start_ratio": min_x / float(w),
+                        "x_end_ratio": max_x / float(w),
+                    })
+
             sub_clean = cleaned[band_top:chord_bot_y, :]
-            sub_clean[remove_mask] = 255
+            sub_clean[~keep_zone] = 255
             cleaned[band_top:chord_bot_y, :] = sub_clean
 
-    return Image.fromarray(cleaned)
+    # X좌표 순으로 정렬
+    detected_voltas.sort(key=lambda v: (v["sys_idx"], v["x_start_ratio"]))
+    out_img = Image.fromarray(cleaned)
+    return (out_img, detected_voltas) if return_voltas else out_img
+
+
+def apply_detected_voltas(scan_img_path: str, score_obj: stream.Score) -> stream.Score:
+    """가사·기타코드 제거 후 추출된 볼타 괄호 좌표에만 정확히 1·2번 RepeatBracket을 삽입합니다."""
+    try:
+        from PIL import Image
+        im = Image.open(scan_img_path).convert("RGB")
+        _, voltas = clean_lyrics_and_chords(im, return_voltas=True)
+        if not voltas:
+            return score_obj
+
+        parts = list(score_obj.parts)
+        if not parts:
+            return score_obj
+        measures = list(parts[0].getElementsByClass(stream.Measure))
+        if not measures:
+            return score_obj
+
+        num_sys = max(1, voltas[0]["num_systems"])
+        m_per_sys = max(1.0, len(measures) / float(num_sys))
+
+        for v_idx, v in enumerate(voltas[:2], start=1):
+            s_idx = v["sys_idx"]
+            # 해당 단(System)의 시작 마디와 끝 마디 범위 계산
+            sys_m_start = int(round(s_idx * m_per_sys))
+            sys_m_end = min(len(measures), int(round((s_idx + 1) * m_per_sys)))
+            if sys_m_start >= len(measures):
+                continue
+
+            sys_measures = measures[sys_m_start:max(sys_m_start + 1, sys_m_end)]
+            n_sm = len(sys_measures)
+            # 단 내 X비율(0.15~0.95)을 마디 인덱스로 매핑 (왼쪽 음자리표 여백 ~0.13 보정)
+            norm_start = max(0.0, (v["x_start_ratio"] - 0.12) / 0.85)
+            norm_end = min(1.0, (v["x_end_ratio"] - 0.12) / 0.85)
+
+            m_i1 = min(n_sm - 1, max(0, int(norm_start * n_sm)))
+            m_i2 = min(n_sm - 1, max(m_i1, int(np.ceil(norm_end * n_sm)) - 1)) if 'np' in globals() else m_i1
+            target_measures = sys_measures[m_i1:m_i2 + 1]
+            if target_measures:
+                parts[0].insert(0, spanner.RepeatBracket(target_measures, number=str(v_idx)))
+    except Exception:
+        pass
+    return score_obj
 
 
 def enhance_score_image(pil_img):
@@ -1118,6 +1167,8 @@ async def upload_score(file: UploadFile = File(...)):
             s = wrapper
 
         s = normalize_score_measures(s)
+        if scan_img_path:
+            s = apply_detected_voltas(scan_img_path, s)
         # 오인식(코드/크레센도/가사를 도돌이표 및 1·2번 괄호로 판별) 방지를 위해 수동 주입 비활성화
         # if scan_img_path:
         #     s = detect_and_inject_repeats(scan_img_path, s)
