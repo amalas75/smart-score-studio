@@ -818,8 +818,8 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
             cleaned[lyric_start_y:band_bot, :] = 255
             ink[lyric_start_y:band_bot, :] = False
 
-        # 4단계: 기타코드 제거 & 오선 위쪽 볼타 괄호(┌──)만 검출 (0.55*sh 위쪽만 검사하여 16분음표 빔 배제)
-        chord_bot_y = max(band_top, s_top - int(sh * 0.55))
+        # 4단계: 기타코드 제거 & 오선 위쪽 볼타 괄호(┌──)만 검출
+        chord_bot_y = max(band_top, s_top - int(sh * 0.45))
         sys_volta = None
         if band_top < chord_bot_y:
             zone = ink[band_top:chord_bot_y, :]
@@ -852,12 +852,13 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                 comp_w = max_x - min_x + 1
                 comp_h = max_y - min_y + 1
 
-                # ┌ 형태의 수평 볼타 괄호: 가로 길고(0.85*sh 이상), 상하 높이 4px~0.8*sh, 맨 위 수평선 비율 60% 이상
-                if comp_w >= int(sh * 0.85) and 4 <= comp_h <= int(sh * 0.80):
-                    top_bar_xs = len(set(px for py, px in comp if py <= min_y + 3))
-                    # 오른쪽 끝에도 세로 기둥이 여러 개 달린 음표 빔(♬) 제외
-                    right_leg_pixels = sum(1 for py, px in comp if px >= max_x - 3 and py > min_y + 3)
-                    if top_bar_xs >= comp_w * 0.60 and right_leg_pixels <= 3:
+                # 볼타 괄호(┌──): 가로 0.75*sh 이상, 높이 3px~0.8*sh, 맨 위 수평선 65% 이상, 오른쪽 끝 음표 기둥 없음
+                if comp_w >= int(sh * 0.75) and 3 <= comp_h <= int(sh * 0.80):
+                    top_bar_xs = len(set(px for py, px in comp if py <= min_y + 2))
+                    # 16분음표 이중 빔(♬)은 괄호와 달리 가로선 바로 아래에도 또 다른 긴 가로선이 겹쳐 있음
+                    second_bar_xs = len(set(px for py, px in comp if min_y + 3 <= py <= min_y + 6))
+                    right_leg_pixels = sum(1 for py, px in comp if px >= max_x - 3 and py > min_y + 2)
+                    if top_bar_xs >= comp_w * 0.65 and second_bar_xs < comp_w * 0.45 and right_leg_pixels <= 3:
                         for py, px in comp:
                             keep_zone[py, px] = True
                         num_x1 = max(0, min_x)
@@ -894,7 +895,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
     """
     볼타 괄호(1·2번)는 시작 마디 1마디 길이로 열고 그 마디 끝에서 즉시 닫습니다.
-    OSMD가 ending stop을 무시하지 않도록 right barline에 bar-style을 먼저 보장합니다.
+    OSMD가 1마디 안에서 정확히 꺾어서 닫도록 end-length와 bar-style을 명시합니다.
     """
     if not scan_img_path:
         return xml_str
@@ -932,7 +933,11 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
             if left_bl is None:
                 left_bl = ET.Element("barline", {"location": "left"})
                 target_m.insert(0, left_bl)
-            left_bl.append(ET.Element("ending", {"number": str(v_idx), "type": "start"}))
+            left_bl.append(ET.Element("ending", {
+                "number": str(v_idx),
+                "type": "start",
+                "end-length": "15",
+            }))
 
             # 2) 같은 마디 맨 끝(location="right")에서 볼타 즉시 종료
             right_bl = None
@@ -953,7 +958,11 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
                     bs.text = "regular"
                     right_bl.insert(0, bs)
 
-            right_bl.append(ET.Element("ending", {"number": str(v_idx), "type": end_type}))
+            right_bl.append(ET.Element("ending", {
+                "number": str(v_idx),
+                "type": end_type,
+                "end-length": "15",
+            }))
 
         return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
     except Exception:
