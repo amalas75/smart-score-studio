@@ -729,8 +729,109 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
 
 
+def clean_lyrics_and_chords(pil_img):
+    """
+    1단계: 오선 아래쪽 가사 영역 전체 제거
+    2단계: 오선 위쪽에서 기타코드 글자 덩어리만 선별 제거하고 1·2번 볼타(Volta) 괄호 수평선은 보존
+    3단계: 순수 악보(오선·음표·도돌이표·볼타 괄호)만 반환
+    """
+    from PIL import Image
+    import numpy as np
+
+    rgb = np.array(pil_img.convert("RGB"))
+    gray = np.array(pil_img.convert("L"))
+    h, w = gray.shape
+    ink = gray < 185
+
+    # 오선(5줄) 행 탐지
+    row_sums = np.sum(ink, axis=1)
+    staff_rows = np.where(row_sums > w * 0.35)[0]
+    if len(staff_rows) < 5:
+        return pil_img
+
+    systems = []
+    st = pr = int(staff_rows[0])
+    for r in staff_rows[1:]:
+        r = int(r)
+        if r - pr > max(22, int(h * 0.018)):
+            systems.append((st, pr))
+            st = r
+        pr = r
+    systems.append((st, pr))
+
+    cleaned = rgb.copy()
+
+    for idx, (s_top, s_bot) in enumerate(systems):
+        sh = max(20, s_bot - s_top)
+
+        # 단(System)의 상하 경계 계산
+        prev_bot = systems[idx - 1][1] if idx > 0 else 0
+        next_top = systems[idx + 1][0] if idx + 1 < len(systems) else h
+
+        band_top = max(0, (prev_bot + s_top) // 2) if idx > 0 else max(0, s_top - int(sh * 1.8))
+        band_bot = min(h, (s_bot + next_top) // 2) if idx + 1 < len(systems) else min(h, s_bot + int(sh * 1.8))
+
+        # [1단계: 가사 제거] 오선 맨 아랫줄 + 낮은 덧줄 여유(0.62 * sh) 아래는 전부 가사이므로 흰색 마스킹
+        lyric_start_y = min(band_bot, s_bot + int(sh * 0.62))
+        if lyric_start_y < band_bot:
+            cleaned[lyric_start_y:band_bot, :] = 255
+
+        # [2단계: 기타코드 제거 & 1·2번 볼타 괄호 보존]
+        # 오선 위 덧줄 여유(0.52 * sh)보다 더 위쪽 영역(chord_zone)에서 글자(코드)만 지우고 가로 긴 볼타 괄호는 남김
+        chord_bot_y = max(band_top, s_top - int(sh * 0.52))
+        if band_top < chord_bot_y:
+            zone = ink[band_top:chord_bot_y, :]
+            zh, zw = zone.shape
+            visited = np.zeros((zh, zw), dtype=bool)
+            keep_zone = np.zeros((zh, zw), dtype=bool)
+
+            # 8방향 연결 요소(Connected Components) 탐색으로 볼타 괄호 수평선 식별
+            ys, xs = np.where(zone)
+            for sy, sx in zip(ys, xs):
+                if visited[sy, sx]:
+                    continue
+                stack = [(int(sy), int(sx))]
+                visited[sy, sx] = True
+                comp = []
+                min_x = max_x = int(sx)
+                min_y = max_y = int(sy)
+                while stack:
+                    cy, cx = stack.pop()
+                    comp.append((cy, cx))
+                    if cx < min_x: min_x = cx
+                    if cx > max_x: max_x = cx
+                    if cy < min_y: min_y = cy
+                    if cy > max_y: max_y = cy
+                    for ny in range(max(0, cy - 1), min(zh, cy + 2)):
+                        for nx in range(max(0, cx - 1), min(zw, cx + 2)):
+                            if zone[ny, nx] and not visited[ny, nx]:
+                                visited[ny, nx] = True
+                                stack.append((ny, nx))
+
+                comp_w = max_x - min_x + 1
+                comp_h = max_y - min_y + 1
+                # 볼타(1·2번) 괄호는 가로로 길쭉한 직선(폭이 오선 높이의 1.25배 이상)이므로 보존
+                if comp_w >= int(sh * 1.25) and comp_h <= int(sh * 0.75):
+                    for py, px in comp:
+                        keep_zone[py, px] = True
+                    # 볼타 괄호 왼쪽 시작부 바로 안쪽의 작은 '1.' / '2.' 숫자 영역도 함께 보존
+                    num_x1 = max(0, min_x)
+                    num_x2 = min(zw, min_x + int(sh * 0.85))
+                    num_y1 = max(0, min_y)
+                    num_y2 = min(zh, min_y + int(sh * 0.75))
+                    keep_zone[num_y1:num_y2, num_x1:num_x2] = True
+
+            # 볼타 괄호로 판별되지 않은 나머지 픽셀(기타코드 글자·숫자·슬래시)만 흰색으로 지움
+            remove_mask = ~keep_zone
+            sub_clean = cleaned[band_top:chord_bot_y, :]
+            sub_clean[remove_mask] = 255
+            cleaned[band_top:chord_bot_y, :] = sub_clean
+
+    return Image.fromarray(cleaned)
+
+
 def enhance_score_image(pil_img):
-    """PIL + numpy만으로 작은 악보를 가로 2600px 이상으로 선명하게 확대·복원합니다."""
+    """가사·기타코드가 제거된 순수 악보를 가로 2600px 이상으로 선명하게 확대합니다."""
     from PIL import Image, ImageFilter, ImageOps
     import numpy as np
 
@@ -741,9 +842,7 @@ def enhance_score_image(pil_img):
         pil_img = pil_img.resize((target_w, int(h * scale)), Image.Resampling.LANCZOS)
 
     gray = pil_img.convert("L")
-    # 언샤프 마스크로 흐릿한 도돌이 점(:)과 16분음표 꼬리 선명화
-    sharp = gray.filter(ImageFilter.UnsharpMask(radius=2.0, percent=160, threshold=3))
-    # 배경 노이즈 제거 및 선명한 흑백 대비 복원
+    sharp = gray.filter(ImageFilter.UnsharpMask(radius=1.8, percent=150, threshold=3))
     sharp = ImageOps.autocontrast(sharp, cutoff=2)
     arr = np.array(sharp)
     arr = np.where(arr > 215, 255, arr).astype(np.uint8)
@@ -751,14 +850,17 @@ def enhance_score_image(pil_img):
 
 
 def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
-    """긴 악보를 오선(5줄) 기준으로 2단씩 분할하고 각 조각을 초고해상도로 선명화합니다."""
+    """1) 가사 제거 -> 2) 기타코드 제거 -> 3) 단 단위 분할 및 고해상도 선명화 후 OMR에 전달합니다."""
     from PIL import Image
     import numpy as np
 
     try:
-        pil_img = Image.open(img_path).convert("RGB")
+        raw_img = Image.open(img_path).convert("RGB")
     except Exception:
         return [img_path]
+
+    # 전체 악보에서 먼저 가사와 기타코드를 깨끗이 지움 (볼타 1·2번 괄호는 보존)
+    pil_img = clean_lyrics_and_chords(raw_img)
 
     w, h = pil_img.size
     gray_arr = np.array(pil_img.convert("L"))
@@ -794,8 +896,8 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
         top_sys = group[0][0]
         bot_sys = group[-1][1]
 
-        y1 = max(0, top_sys - 95) if idx == 0 else max(0, (systems[idx - 1][1] + top_sys) // 2)
-        y2 = min(h, bot_sys + 110) if idx + 2 >= len(systems) else min(h, (bot_sys + systems[idx + 2][0]) // 2)
+        y1 = max(0, top_sys - 110) if idx == 0 else max(0, (systems[idx - 1][1] + top_sys) // 2)
+        y2 = min(h, bot_sys + 90) if idx + 2 >= len(systems) else min(h, (bot_sys + systems[idx + 2][0]) // 2)
 
         crop = enhance_score_image(pil_img.crop((0, y1, w, y2)))
         chunk_path = os.path.join(work_dir, f"chunk_{idx // 2:02d}.png")
@@ -806,13 +908,18 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
 
 
 def sanitize_omr_xml(xml_str: str) -> str:
-    """homr 원본 MusicXML 구조를 보존하면서 오인식된 8vb 태그만 제거합니다."""
+    """homr 원본 인식 결과에서 8vb 오인식만 제거하고 도돌이표(repeat)와 1·2번 볼타(ending)는 보존합니다."""
     import xml.etree.ElementTree as ET
-    root = ET.fromstring(xml_str)
-    for elem in root.iter():
-        for child in list(elem):
+    try:
+        root = ET.fromstring(xml_str)
+    except Exception:
+        return xml_str
+
+    for parent in root.iter():
+        for child in list(parent):
             if child.tag.split("}")[-1] == "clef-octave-change":
-                elem.remove(child)
+                parent.remove(child)
+
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
 
 
