@@ -760,7 +760,7 @@ def _detect_true_staves(ink):
 
 def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
     """
-    1) 제목 제거 -> 2) 작사·작곡자 제거 -> 3) 가사 제거 -> 4) 기타코드 제거(볼타 괄호 보존)
+    1) 제목 제거 -> 2) 작사·작곡자 제거 -> 3) 가사 제거 -> 4) 기타코드 제거(┌1. / ┌2. 볼타 괄호만 보존)
     """
     from PIL import Image
     import numpy as np
@@ -818,8 +818,8 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
             cleaned[lyric_start_y:band_bot, :] = 255
             ink[lyric_start_y:band_bot, :] = False
 
-        # 4단계: 기타코드 제거 & 오선 위쪽에 떠 있는 볼타 괄호만 검출 (0.65*sh 이상 위쪽만 검사해 오선·음표빔 배제)
-        chord_bot_y = max(band_top, s_top - int(sh * 0.42))
+        # 4단계: 기타코드 제거 & 오선 위쪽 볼타 괄호(┌──)만 검출 (0.55*sh 위쪽만 검사하여 16분음표 빔 배제)
+        chord_bot_y = max(band_top, s_top - int(sh * 0.55))
         sys_volta = None
         if band_top < chord_bot_y:
             zone = ink[band_top:chord_bot_y, :]
@@ -852,10 +852,12 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                 comp_w = max_x - min_x + 1
                 comp_h = max_y - min_y + 1
 
-                if comp_w >= int(sh * 0.85) and int(sh * 0.15) <= comp_h <= int(sh * 0.80):
-                    left_leg_pixels = sum(1 for py, px in comp if px <= min_x + 4)
+                # ┌ 형태의 수평 볼타 괄호: 가로 길고(0.85*sh 이상), 상하 높이 4px~0.8*sh, 맨 위 수평선 비율 60% 이상
+                if comp_w >= int(sh * 0.85) and 4 <= comp_h <= int(sh * 0.80):
                     top_bar_xs = len(set(px for py, px in comp if py <= min_y + 3))
-                    if left_leg_pixels >= 2 and top_bar_xs >= comp_w * 0.62:
+                    # 오른쪽 끝에도 세로 기둥이 여러 개 달린 음표 빔(♬) 제외
+                    right_leg_pixels = sum(1 for py, px in comp if px >= max_x - 3 and py > min_y + 3)
+                    if top_bar_xs >= comp_w * 0.60 and right_leg_pixels <= 3:
                         for py, px in comp:
                             keep_zone[py, px] = True
                         num_x1 = max(0, min_x)
@@ -868,15 +870,10 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                         for b_idx, bx in enumerate(internal_bars[:-1]):
                             if min_x > bx - 15:
                                 m_start_in_sys = b_idx + 1
-                        m_end_in_sys = m_start_in_sys
-                        for b_idx, bx in enumerate(internal_bars):
-                            if max_x > bx - 20:
-                                m_end_in_sys = max(m_start_in_sys, b_idx)
 
                         cand = {
                             "sys_idx": idx,
                             "m_start": cum_measures + m_start_in_sys + 1,
-                            "m_end": cum_measures + min(measures_in_sys - 1, m_end_in_sys) + 1,
                             "width": comp_w,
                         }
                         if sys_volta is None or cand["width"] > sys_volta["width"]:
@@ -895,7 +892,10 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
 
 
 def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
-    """볼타 괄호(1·2번)는 항상 시작 마디 1마디 길이로 열고 그 마디 끝에서 즉시 닫습니다."""
+    """
+    볼타 괄호(1·2번)는 시작 마디 1마디 길이로 열고 그 마디 끝에서 즉시 닫습니다.
+    OSMD가 ending stop을 무시하지 않도록 right barline에 bar-style을 먼저 보장합니다.
+    """
     if not scan_img_path:
         return xml_str
     try:
@@ -934,7 +934,7 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
                 target_m.insert(0, left_bl)
             left_bl.append(ET.Element("ending", {"number": str(v_idx), "type": "start"}))
 
-            # 2) 같은 마디 맨 끝(location="right")에서 볼타 즉시 종료 (1마디 길이 고정)
+            # 2) 같은 마디 맨 끝(location="right")에서 볼타 즉시 종료
             right_bl = None
             for child in list(target_m):
                 if child.tag.split("}")[-1] == "barline" and child.get("location") == "right":
@@ -942,7 +942,17 @@ def inject_voltas_into_xml(xml_str: str, scan_img_path: str | None) -> str:
                     break
             if right_bl is None:
                 right_bl = ET.Element("barline", {"location": "right"})
+                bs = ET.Element("bar-style")
+                bs.text = "regular"
+                right_bl.append(bs)
                 target_m.append(right_bl)
+            else:
+                has_bs = any(c.tag.split("}")[-1] == "bar-style" for c in list(right_bl))
+                if not has_bs:
+                    bs = ET.Element("bar-style")
+                    bs.text = "regular"
+                    right_bl.insert(0, bs)
+
             right_bl.append(ET.Element("ending", {"number": str(v_idx), "type": end_type}))
 
         return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
