@@ -768,7 +768,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
     rgb = np.array(pil_img.convert("RGB"))
     gray = np.array(pil_img.convert("L"))
     h, w = gray.shape
-    ink = gray < 185
+    ink = gray < 210
 
     systems = _detect_true_staves(ink)
     if not systems:
@@ -819,7 +819,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
             ink[lyric_start_y:band_bot, :] = False
 
         # 4단계: 기타코드 제거 & 오선 위쪽 볼타 괄호(┌──)만 검출
-        chord_bot_y = max(band_top, s_top - int(sh * 0.45))
+        chord_bot_y = max(band_top, s_top - int(sh * 0.35))
         sys_volta = None
         if band_top < chord_bot_y:
             zone = ink[band_top:chord_bot_y, :]
@@ -853,7 +853,7 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
                 comp_h = max_y - min_y + 1
 
                 # 볼타 괄호(┌──): 가로 0.75*sh 이상, 높이 3px~0.8*sh, 맨 위 수평선 65% 이상, 오른쪽 끝 음표 기둥 없음
-                if comp_w >= int(sh * 0.75) and 3 <= comp_h <= int(sh * 0.80):
+                if comp_w >= int(sh * 0.65) and 3 <= comp_h <= int(sh * 0.85):
                     top_bar_xs = len(set(px for py, px in comp if py <= min_y + 2))
                     # 16분음표 이중 빔(♬)은 괄호와 달리 가로선 바로 아래에도 또 다른 긴 가로선이 겹쳐 있음
                     # 16분음표 이중빔은 덩어리 전체 잉크 밀도가 매우 높고(55% 초과), 볼타 괄호(┌──)는 선이 얇아 잉크 밀도가 낮음(45% 미만)
