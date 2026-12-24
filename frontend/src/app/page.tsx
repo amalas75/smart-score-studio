@@ -718,6 +718,8 @@ export default function MusicStudio() {
       samplerRef.current.releaseAll();
     }
 
+    const prevFollow = osmd.FollowCursor;
+    osmd.FollowCursor = false;
     cursor.reset();
     cursor.show();
 
@@ -730,10 +732,9 @@ export default function MusicStudio() {
       if (cursorEl) {
         const cRect = cursorEl.getBoundingClientRect();
         const cx = cRect.left + cRect.width / 2;
-        const cy = cRect.top + cRect.height / 2;
-        const dy = Math.abs(cy - clientY);
+        const dy = clientY >= cRect.top - 12 && clientY <= cRect.bottom + 12 ? 0 : Math.min(Math.abs(clientY - cRect.top), Math.abs(clientY - cRect.bottom));
         const dx = Math.abs(cx - clientX);
-        const dist = dy * 25.0 + dx;
+        const dist = dy * 50.0 + dx;
         if (dist < bestDist) {
           bestDist = dist;
           bestVisualIdx = vIdx;
@@ -750,6 +751,7 @@ export default function MusicStudio() {
         cursor.next();
       }
     }
+    osmd.FollowCursor = prevFollow;
 
     let targetStepIdx = steps.findIndex((s) => s.moveCursor && s.visualStepIndex === bestVisualIdx);
     if (targetStepIdx < 0) targetStepIdx = 0;
