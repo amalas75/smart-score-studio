@@ -1294,10 +1294,15 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
             raise RuntimeError(f"OMR 워커({worker_url}) 연결 실패: {e}")
     # 회사 PC 등 로컬에 Audiveris가 설치되어 있으면 정통 OMR 엔진(Audiveris CLI) 최우선 실행
     audiveris_candidates = [
+        os.environ.get("AUDIVERIS_PATH", ""),
         shutil.which("Audiveris"),
         shutil.which("audiveris"),
         r"C:\Program Files\Audiveris\Audiveris.exe",
+        r"C:\Program Files\Audiveris\bin\Audiveris.exe",
         r"C:\Program Files (x86)\Audiveris\Audiveris.exe",
+        r"C:\Program Files (x86)\Audiveris\bin\Audiveris.exe",
+        r"C:\Audiveris\Audiveris.exe",
+        r"C:\Audiveris\bin\Audiveris.exe",
     ]
     audiveris_exe = next((p for p in audiveris_candidates if p and os.path.exists(p)), None)
     if audiveris_exe:
@@ -1326,6 +1331,8 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
         else:
             err_tail = (aud_proc.stderr or aud_proc.stdout or "")[-400:]
             raise RuntimeError(f"Audiveris 악보 인식 실패: {err_tail}")
+    elif os.name == "nt":
+        raise RuntimeError("Windows 워커 PC에서 Audiveris.exe를 찾지 못했습니다. Audiveris 설치 경로를 확인해 주세요.")
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
