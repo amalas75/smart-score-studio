@@ -83,20 +83,25 @@ def score_to_xml_string(s: stream.Score, measures_per_line: int = 4) -> str:
 
     has_anacrusis = False
     first_part = s.parts[0] if s.parts else s
-    first_m = first_part.recurse().getElementsByClass(stream.Measure).first()
+    measures = list(first_part.recurse().getElementsByClass(stream.Measure))
+    first_m = measures[0] if measures else None
+    ts = first_part.recurse().getElementsByClass("TimeSignature").first()
+    full_bar_ql = float(ts.barDuration.quarterLength) if ts is not None else 4.0
+
     if first_m is not None:
         visible_ql = sum(
-            el.quarterLength
+            float(el.quarterLength)
             for el in first_m.notesAndRests
             if not getattr(el.style, "hideObjectOnPrint", False)
         )
         note_ql = sum(
-            el.quarterLength
+            float(el.quarterLength)
             for el in first_m.notes
             if not getattr(el.style, "hideObjectOnPrint", False)
         )
         is_m0 = (first_m.number == 0) or (getattr(first_m, "paddingLeft", 0) or 0) > 0
-        if is_m0 or (0 < visible_ql < 3.5) or (0 < note_ql <= 1.5):
+        # 1마디의 조건(full_bar_ql)을 충족하지 못한 첫 번째 마디이면 무조건 못갖춘마디 -> 첫 행 5마디
+        if is_m0 or (0 < visible_ql < full_bar_ql - 1e-4) or (0 < note_ql < full_bar_ql - 1e-4):
             has_anacrusis = True
 
     exporter = m21ToXml.GeneralObjectExporter(s)
@@ -105,7 +110,6 @@ def score_to_xml_string(s: stream.Score, measures_per_line: int = 4) -> str:
 
     xml_str = xml_str.replace('<ending number="2" type="stop"', '<ending number="2" type="discontinue"')
     return inject_fixed_line_breaks_xml(xml_str, measures_per_line=measures_per_line, has_anacrusis=has_anacrusis)
-
 
 def normalize_score_measures(s: stream.Score) -> stream.Score:
     ts_list = s.recurse().getElementsByClass("TimeSignature")
