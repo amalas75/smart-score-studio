@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
 import * as Tone from "tone";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "https://smart-score-studio.onrender.com";
 
 type SolfegeMode = "none" | "movable" | "fixed";
 type AccompanimentStyle = "none" | "arpeggio" | "chord";
