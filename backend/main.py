@@ -90,7 +90,13 @@ def score_to_xml_string(s: stream.Score, measures_per_line: int = 4) -> str:
             for el in first_m.notesAndRests
             if not getattr(el.style, "hideObjectOnPrint", False)
         )
-        if 0 < visible_ql < 3.5:
+        note_ql = sum(
+            el.quarterLength
+            for el in first_m.notes
+            if not getattr(el.style, "hideObjectOnPrint", False)
+        )
+        is_m0 = (first_m.number == 0) or (getattr(first_m, "paddingLeft", 0) or 0) > 0
+        if is_m0 or (0 < visible_ql < 3.5) or (0 < note_ql <= 1.5):
             has_anacrusis = True
 
     exporter = m21ToXml.GeneralObjectExporter(s)
