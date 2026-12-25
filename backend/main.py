@@ -1125,16 +1125,17 @@ def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
 
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
     import gc
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["ORT_INTRA_OP_NUM_THREADS"] = "1"
+    threads = "1" if os.environ.get("OMR_WORKER_URL") else "2"
+    os.environ["OMP_NUM_THREADS"] = threads
+    os.environ["MKL_NUM_THREADS"] = threads
+    os.environ["OPENBLAS_NUM_THREADS"] = threads
+    os.environ["ORT_INTRA_OP_NUM_THREADS"] = threads
     try:
         from PIL import Image
         with Image.open(img_path) as im:
-            if im.width > 1100:
+            if im.width > 1250:
                 new_h = int(im.height * (1100 / im.width))
-                im = im.resize((1100, new_h), Image.Resampling.LANCZOS)
+                im = im.resize((1250, new_h), Image.Resampling.LANCZOS)
                 im.save(img_path)
     except Exception:
         pass
