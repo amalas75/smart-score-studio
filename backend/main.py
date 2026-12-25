@@ -716,9 +716,9 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         f"Content-Type: image/png\r\n\r\n"
     ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
-    # 1. Cloudflare 100초(HTTP 524) 제한 우회를 위해 비동기 접수(/api/upload-async) 사용
+    # 1. Cloudflare 100초(HTTP 524) 제한 우회를 위해 비동기 접수(/api/upload/async) 사용
     req = urllib.request.Request(
-        f"{worker_url}/api/upload-async",
+        f"{worker_url}/api/upload/async",
         data=body,
         headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
