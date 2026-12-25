@@ -190,6 +190,18 @@ export default function MusicStudio() {
   const [tempo, setTempo] = useState<number>(100);
   const [loading, setLoading] = useState<boolean>(false);
   const [uploading, setUploading] = useState<boolean>(false);
+  const [uploadElapsed, setUploadElapsed] = useState<number>(0);
+
+  useEffect(() => {
+    if (!uploading) {
+      setUploadElapsed(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setUploadElapsed((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [uploading]);
   const [pianoLoaded, setPianoLoaded] = useState<boolean>(false);
   const [uploadStatus, setUploadStatus] = useState<string>("");
   const [mobileSheetOpen, setMobileSheetOpen] = useState<boolean>(false);
@@ -1437,12 +1449,40 @@ export default function MusicStudio() {
         {/* 반응형 악보 캔버스 (모바일 가로 100%, 인쇄 시 A4 규격) */}
         <div className="relative bg-white rounded-xl border border-black/40 shadow-2xl p-2 sm:p-6 lg:p-8 min-h-[60vh] lg:min-h-[1122px] w-full max-w-[1040px] score-print-area">
           {(loading || uploading) && (
-            <div className="absolute inset-0 bg-white/75 backdrop-blur-[1px] flex items-center justify-center z-10 rounded-xl no-print px-4 text-center">
-              <span className="text-sm font-semibold text-indigo-600">
-                {uploading
-                  ? "악보 이미지/PDF를 음표로 변환하고 있습니다..."
-                  : "악보 및 반주를 계산 중입니다..."}
-              </span>
+            <div className="absolute inset-0 bg-white/85 backdrop-blur-[2px] flex items-center justify-center z-10 rounded-xl no-print px-4 text-center">
+              {uploading ? (() => {
+                const pct = Math.min(95, Math.round((1 - Math.exp(-uploadElapsed / 22)) * 96));
+                const stepText =
+                  uploadElapsed < 5
+                    ? "1/3단계: 악보 이미지 최적화 및 AI 서버 전송 중..."
+                    : uploadElapsed < 25
+                    ? "2/3단계: AI 오선·음표·조표 정밀 인식 분석 중..."
+                    : "3/3단계: 고화질 악보 데이터 조립 및 마무리 중...";
+                const mm = String(Math.floor(uploadElapsed / 60)).padStart(2, "0");
+                const ss = String(uploadElapsed % 60).padStart(2, "0");
+                return (
+                  <div className="w-full max-w-sm bg-white border border-indigo-100 shadow-lg rounded-2xl p-5 space-y-3">
+                    <div className="flex items-center justify-between text-xs font-bold text-indigo-600">
+                      <span>AI 악보 변환 진행 중</span>
+                      <span>{pct}% ({mm}:{ss})</span>
+                    </div>
+                    <div className="w-full h-2.5 bg-indigo-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-600 rounded-full transition-all duration-700 ease-out"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <p className="text-xs font-medium text-gray-700">{stepText}</p>
+                    <p className="text-[11px] text-gray-400">
+                      보통 15~35초 소요됩니다 (첫 실행 또는 고해상도 악보는 최대 1분)
+                    </p>
+                  </div>
+                );
+              })() : (
+                <span className="text-sm font-semibold text-indigo-600">
+                  악보 및 반주를 계산 중입니다...
+                </span>
+              )}
             </div>
           )}
           <div ref={containerRef} className="w-full max-w-[980px] mx-auto osmd-responsive-canvas" />
