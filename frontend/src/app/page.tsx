@@ -592,11 +592,12 @@ export default function MusicStudio() {
     rules.VoiceSpacingMultiplierVexflow = isMobile ? 0.46 : effectiveDense ? 0.58 : 0.78;
     rules.VoiceSpacingAddendVexflow = isMobile ? 0.6 : effectiveDense ? 1.1 : 2.2;
     // 페이지 좌우 여백 축소 및 음표/악보 크기 약 12% 축소(0.88배)로 5마디 행을 한 줄에 강제 고정
-    rules.PageLeftMargin = isMobile ? 1.5 : 2.2;
-    rules.PageRightMargin = isMobile ? 1.5 : 2.2;
-    rules.SystemLeftMargin = 0.0;
-    rules.SystemRightMargin = 0.0;
-    rules.MinNoteDistance = isMobile ? 1.6 : 2.0;
+    const rAny = rules as any;
+    rAny.PageLeftMargin = isMobile ? 1.5 : 2.2;
+    rAny.PageRightMargin = isMobile ? 1.5 : 2.2;
+    rAny.SystemLeftMargin = 0.0;
+    rAny.SystemRightMargin = 0.0;
+    rAny.MinNoteDistance = isMobile ? 1.6 : 2.0;
     osmd.Zoom = isMobile ? 0.82 : 0.88;
     rules.NewSystemAtXMLNewSystemAttribute = true;
     rules.NewPageAtXMLNewPageAttribute = false;
