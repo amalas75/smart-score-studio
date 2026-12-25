@@ -745,8 +745,12 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
             job_data = json.loads(poll_resp.read().decode("utf-8"))
         status = job_data.get("status")
         if status == "done":
-            res = job_data.get("result") or {}
-            return res.get("xml")
+            res = job_data.get("result") if isinstance(job_data.get("result"), dict) else {}
+            data = job_data.get("data") if isinstance(job_data.get("data"), dict) else {}
+            xml_out = job_data.get("xml") or res.get("xml") or data.get("xml")
+            if not xml_out:
+                raise RuntimeError(f"워커 응답에 xml 키가 없습니다. keys={list(job_data.keys())}")
+            return xml_out
         if status == "error":
             raise RuntimeError(job_data.get("error") or "원격 OMR 워커 처리 오류")
     raise RuntimeError("원격 OMR 워커 비동기 작업 대기 시간(600초) 초과")
