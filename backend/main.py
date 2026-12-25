@@ -1271,7 +1271,7 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
 
     gc.collect()
     # 원본 전체 이미지가 들어왔을 때만 단 단위 분할 수행 (이미 분할된 chunk는 재분할 방지)
-    if not os.path.basename(img_path).startswith("chunk_"):
+    if not os.path.basename(img_path).startswith("chunk_") and not os.environ.get("OMR_WORKER_URL"):
         chunks = split_score_into_chunks(img_path, work_dir)
         if len(chunks) > 1:
             xml_results = []
@@ -1292,6 +1292,41 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
             raise RuntimeError(f"OMR 워커({worker_url}) HTTP {he.code} 오류: {err_body}")
         except Exception as e:
             raise RuntimeError(f"OMR 워커({worker_url}) 연결 실패: {e}")
+    # 회사 PC 등 로컬에 Audiveris가 설치되어 있으면 정통 OMR 엔진(Audiveris CLI) 최우선 실행
+    audiveris_candidates = [
+        shutil.which("Audiveris"),
+        shutil.which("audiveris"),
+        r"C:\Program Files\Audiveris\Audiveris.exe",
+        r"C:\Program Files (x86)\Audiveris\Audiveris.exe",
+    ]
+    audiveris_exe = next((p for p in audiveris_candidates if p and os.path.exists(p)), None)
+    if audiveris_exe:
+        aud_out = os.path.join(work_dir, "audiveris_out")
+        os.makedirs(aud_out, exist_ok=True)
+        aud_cmd = [audiveris_exe, "-batch", "-export", "-output", aud_out, "--", img_path]
+        aud_proc = subprocess.run(
+            aud_cmd,
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        mxl_files = sorted(Path(aud_out).rglob("*.mxl")) + sorted(Path(aud_out).rglob("*.musicxml")) + sorted(Path(aud_out).rglob("*.xml"))
+        if mxl_files:
+            target_f = mxl_files[0]
+            if target_f.suffix.lower() == ".mxl":
+                import zipfile
+                with zipfile.ZipFile(target_f, "r") as zf:
+                    xml_names = [n for n in zf.namelist() if n.endswith(".xml") and not n.startswith("META-INF")]
+                    if xml_names:
+                        return sanitize_omr_xml(zf.read(xml_names[0]).decode("utf-8", errors="replace"))
+            else:
+                return sanitize_omr_xml(target_f.read_text(encoding="utf-8", errors="replace"))
+        else:
+            err_tail = (aud_proc.stderr or aud_proc.stdout or "")[-400:]
+            raise RuntimeError(f"Audiveris 악보 인식 실패: {err_tail}")
+
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -1375,9 +1410,8 @@ async def upload_score(file: UploadFile = File(...)):
                 scan_img_path = os.path.join(tmpdir, "scan_input.png")
                 im.save(scan_img_path, "PNG")
 
-                cleaned_im = im if is_worker_chunk else clean_lyrics_and_chords(im)
                 clean_img_path = os.path.join(tmpdir, Path(filename).name if is_worker_chunk else "clean_input.png")
-                cleaned_im.save(clean_img_path, "PNG")
+                im.save(clean_img_path, "PNG")
 
                 xml_text = run_homr_on_image(clean_img_path, tmpdir)
                 if is_worker_chunk and not os.environ.get("OMR_WORKER_URL"):
