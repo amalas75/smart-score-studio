@@ -998,7 +998,7 @@ def enhance_score_image(pil_img):
     import numpy as np
 
     w, h = pil_img.size
-    target_w = 1800
+    target_w = 1500
     if w < target_w:
         scale = target_w / float(w)
         pil_img = pil_img.resize((target_w, int(h * scale)), Image.Resampling.LANCZOS)
@@ -1134,15 +1134,7 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
     os.environ["MKL_NUM_THREADS"] = threads
     os.environ["OPENBLAS_NUM_THREADS"] = threads
     os.environ["ORT_INTRA_OP_NUM_THREADS"] = threads
-    try:
-        from PIL import Image
-        with Image.open(img_path) as im:
-            if im.width > 1250:
-                new_h = int(im.height * (1100 / im.width))
-                im = im.resize((1250, new_h), Image.Resampling.LANCZOS)
-                im.save(img_path)
-    except Exception:
-        pass
+
     gc.collect()
     # 원본 전체 이미지가 들어왔을 때만 단 단위 분할 수행 (이미 분할된 chunk는 재분할 방지)
     if not os.path.basename(img_path).startswith("chunk_"):
@@ -1244,11 +1236,14 @@ async def upload_score(file: UploadFile = File(...)):
                     new_h = int(im.height * (1250 / im.width))
                     im = im.resize((1250, new_h), Image.Resampling.LANCZOS)
 
-                clean_img_path = os.path.join(tmpdir, "clean_input.png")
+                is_worker_chunk = Path(filename).name.startswith("chunk_")
+                clean_img_path = os.path.join(tmpdir, Path(filename).name if is_worker_chunk else "clean_input.png")
                 im.save(clean_img_path, "PNG")
                 scan_img_path = clean_img_path
 
                 xml_text = run_homr_on_image(clean_img_path, tmpdir)
+                if is_worker_chunk and not os.environ.get("OMR_WORKER_URL"):
+                    return {"xml": xml_text, "key": "C major", "chords": []}
                 s = converter.parse(xml_text)
             elif ext == ".pdf":
                 doc = fitz.open(input_path)
