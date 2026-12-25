@@ -846,11 +846,39 @@ def clean_lyrics_and_chords(pil_img, return_voltas: bool = False):
         band_top = max(header_cut_y, prev_bot + int(sh * 0.45)) if idx > 0 else header_cut_y
         band_bot = min(h, (s_bot + next_top) // 2) if idx + 1 < len(systems) else min(h, s_bot + int(sh * 1.8))
 
-        # 3단계: 가사 제거
-        lyric_start_y = min(band_bot, s_bot + int(sh * 0.62))
-        if lyric_start_y < band_bot:
-            cleaned[lyric_start_y:band_bot, :] = 255
-            ink[lyric_start_y:band_bot, :] = False
+        # 3단계: 가사 제거 (오선과 연결된 음표 기둥/덧줄은 보존하고 독립된 가사 글자만 s_bot+0.24*sh부터 정밀 제거)
+        lyric_probe_top = max(s_bot + 2, s_bot + int(sh * 0.24))
+        hard_cut_y = min(band_bot, s_bot + int(sh * 0.52))
+        if hard_cut_y < band_bot:
+            cleaned[hard_cut_y:band_bot, :] = 255
+            ink[hard_cut_y:band_bot, :] = False
+        if lyric_probe_top < hard_cut_y:
+            l_zone = ink[s_bot:hard_cut_y, :]
+            lzh, lzw = l_zone.shape
+            l_vis = np.zeros((lzh, lzw), dtype=bool)
+            lys, lxs = np.where(l_zone)
+            for sy, sx in zip(lys, lxs):
+                if l_vis[sy, sx]:
+                    continue
+                stk = [(int(sy), int(sx))]
+                l_vis[sy, sx] = True
+                comp = []
+                touches_staff = False
+                while stk:
+                    cy, cx = stk.pop()
+                    comp.append((cy, cx))
+                    if cy <= 2:
+                        touches_staff = True
+                    for ny in range(max(0, cy - 1), min(lzh, cy + 2)):
+                        for nx in range(max(0, cx - 1), min(lzw, cx + 2)):
+                            if l_zone[ny, nx] and not l_vis[ny, nx]:
+                                l_vis[ny, nx] = True
+                                stk.append((ny, nx))
+                if not touches_staff:
+                    for py, px in comp:
+                        if s_bot + py >= lyric_probe_top:
+                            cleaned[s_bot + py, px] = 255
+                            ink[s_bot + py, px] = False
 
         # 4단계: 기타코드 제거 & 오선 위쪽 볼타 괄호(┌──)만 검출
         chord_bot_y = max(band_top, s_top - int(sh * 0.35))
@@ -1058,17 +1086,25 @@ def enhance_score_image(pil_img):
 
 
 def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
-    """1) 가사 제거 -> 2) 기타코드 제거 -> 3) 단 단위 분할 및 고해상도 선명화 후 OMR에 전달합니다."""
-    from PIL import Image
+    """단(System) 단위로 정밀 분할 후 오선 높이가 최소 110px이 되도록 고배율 확대·선명화하여 OMR에 전달합니다."""
+    from PIL import Image, ImageFilter, ImageOps
     import numpy as np
 
     try:
-        raw_img = Image.open(img_path).convert("RGB")
+        pil_img = Image.open(img_path).convert("RGB")
     except Exception:
         return [img_path]
 
-    # 전체 악보에서 먼저 가사와 기타코드를 깨끗이 지움 (볼타 1·2번 괄호는 보존)
-    pil_img = clean_lyrics_and_chords(raw_img)
+    def _upscale_and_sharpen(crop_im: Image.Image, est_sh: int) -> Image.Image:
+        target_sh = 115.0
+        scale = max(1.35, min(2.6, target_sh / float(max(20, est_sh))))
+        nw = int(crop_im.width * scale)
+        nh = int(crop_im.height * scale)
+        up = crop_im.resize((nw, nh), Image.Resampling.LANCZOS)
+        gray = ImageOps.grayscale(up)
+        gray = ImageOps.autocontrast(gray, cutoff=1)
+        sharp = gray.filter(ImageFilter.UnsharpMask(radius=1.4, percent=160, threshold=3))
+        return sharp.convert("RGB")
 
     w, h = pil_img.size
     gray_arr = np.array(pil_img.convert("L"))
@@ -1077,7 +1113,8 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
 
     staff_rows = np.where(row_sums > w * 0.35)[0]
     if len(staff_rows) < 5 or h < w * 1.15:
-        enhanced = enhance_score_image(pil_img)
+        est_sh = max(30, int((staff_rows[-1] - staff_rows[0]) if len(staff_rows) >= 2 else 45))
+        enhanced = _upscale_and_sharpen(pil_img, est_sh)
         out_p = os.path.join(work_dir, "chunk_00.png")
         enhanced.save(out_p)
         return [out_p]
@@ -1086,34 +1123,37 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
     start_r = prev_r = int(staff_rows[0])
     for r in staff_rows[1:]:
         r = int(r)
-        if r - prev_r > max(30, int(h * 0.025)):
+        if r - prev_r > max(28, int(h * 0.022)):
             systems.append((start_r, prev_r))
             start_r = r
         prev_r = r
     systems.append((start_r, prev_r))
 
-    if len(systems) <= 2:
-        enhanced = enhance_score_image(pil_img)
+    if len(systems) <= 1:
+        est_sh = max(30, systems[0][1] - systems[0][0]) if systems else 45
+        enhanced = _upscale_and_sharpen(pil_img, est_sh)
         out_p = os.path.join(work_dir, "chunk_00.png")
         enhanced.save(out_p)
         return [out_p]
 
+    # 고속 회사 PC 워커 활용 시 1단씩 고배율 확대 처리, 로컬 클라우드 시 2단씩 처리
+    step = 1 if os.environ.get("OMR_WORKER_URL") else 2
     chunks = []
-    for idx in range(0, len(systems), 2):
-        group = systems[idx:idx + 2]
+    for idx in range(0, len(systems), step):
+        group = systems[idx:idx + step]
         top_sys = group[0][0]
         bot_sys = group[-1][1]
+        est_sh = max(25, group[0][1] - group[0][0])
 
-        y1 = max(0, top_sys - 110) if idx == 0 else max(0, (systems[idx - 1][1] + top_sys) // 2)
-        y2 = min(h, bot_sys + 90) if idx + 2 >= len(systems) else min(h, (bot_sys + systems[idx + 2][0]) // 2)
+        y1 = max(0, top_sys - int(est_sh * 1.6)) if idx == 0 else max(0, (systems[idx - 1][1] + top_sys) // 2)
+        y2 = min(h, bot_sys + int(est_sh * 1.4)) if idx + step >= len(systems) else min(h, (bot_sys + systems[idx + step][0]) // 2)
 
-        crop = enhance_score_image(pil_img.crop((0, y1, w, y2)))
-        chunk_path = os.path.join(work_dir, f"chunk_{idx // 2:02d}.png")
+        crop = _upscale_and_sharpen(pil_img.crop((0, y1, w, y2)), est_sh)
+        chunk_path = os.path.join(work_dir, f"chunk_{idx // step:02d}.png")
         crop.save(chunk_path)
         chunks.append(chunk_path)
 
     return chunks if chunks else [img_path]
-
 
 def sanitize_omr_xml(xml_str: str) -> str:
     """homr 원본 인식 결과에서 8vb 오인식만 제거하고 도돌이표(repeat)와 1·2번 볼타(ending)는 보존합니다."""
@@ -1222,9 +1262,9 @@ def run_homr_on_image(img_path: str, work_dir: str) -> str:
     try:
         from PIL import Image as _PILImage
         with _PILImage.open(img_path) as _im:
-            if _im.width > 1800:
-                _nh = int(_im.height * (1800.0 / _im.width))
-                _im.convert("RGB").resize((1800, _nh)).save(img_path)
+            if _im.width > 2800:
+                _nh = int(_im.height * (2800.0 / _im.width))
+                _im.convert("RGB").resize((2800, _nh)).save(img_path)
     except Exception:
         pass
     proc = subprocess.run(
@@ -1278,7 +1318,7 @@ async def upload_score(file: UploadFile = File(...)):
                 else:
                     im = im.convert("RGB")
 
-                max_w = 1800
+                max_w = 2600
                 if im.width > max_w:
                     new_h = int(im.height * (max_w / im.width))
                     im = im.resize((max_w, new_h), Image.Resampling.LANCZOS)
