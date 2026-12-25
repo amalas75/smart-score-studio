@@ -1156,20 +1156,68 @@ def split_score_into_chunks(img_path: str, work_dir: str) -> list[str]:
     return chunks if chunks else [img_path]
 
 def sanitize_omr_xml(xml_str: str) -> str:
-    """homr 원본 인식 결과에서 8vb 오인식만 제거하고 도돌이표(repeat)와 1·2번 볼타(ending)는 보존합니다."""
+    """homr 원본 인식 결과에서 8vb 오인식(태그 존재 또는 비정상적 3옥타브 이하 치우침) 시 +1 옥타브 복원합니다."""
     import xml.etree.ElementTree as ET
     try:
         root = ET.fromstring(xml_str)
     except Exception:
         return xml_str
 
-    for parent in root.iter():
-        for child in list(parent):
-            if child.tag.split("}")[-1] == "clef-octave-change":
-                parent.remove(child)
+    for part in root.iter():
+        if part.tag.split("}")[-1] != "part":
+            continue
+        measures = [m for m in list(part) if m.tag.split("}")[-1] == "measure"]
+
+        # 1) 명시적 clef-octave-change < 0 제거 및 옥타브 추적
+        octave_shift = 0
+        for m in measures:
+            for attr in list(m):
+                if attr.tag.split("}")[-1] == "attributes":
+                    for clef in list(attr):
+                        if clef.tag.split("}")[-1] == "clef":
+                            oct_chg = 0
+                            for ch in list(clef):
+                                if ch.tag.split("}")[-1] == "clef-octave-change":
+                                    try:
+                                        oct_chg = int((ch.text or "0").strip())
+                                    except ValueError:
+                                        oct_chg = 0
+                                    clef.remove(ch)
+                            octave_shift = -oct_chg if oct_chg < 0 else 0
+            if octave_shift != 0:
+                for note in m.iter():
+                    if note.tag.split("}")[-1] == "note":
+                        for pitch in list(note):
+                            if pitch.tag.split("}")[-1] == "pitch":
+                                for oct_el in list(pitch):
+                                    if oct_el.tag.split("}")[-1] == "octave" and oct_el.text:
+                                        try:
+                                            val = int(oct_el.text.strip())
+                                            if val <= 4:
+                                                oct_el.text = str(val + octave_shift)
+                                        except ValueError:
+                                            pass
+
+        # 2) 태그 없이도 전체 음표의 75% 이상이 octave <= 3(가온도 아래 덧줄)으로 8vb 오인식된 경우 전체 +1 옥타브 복원
+        oct_els = []
+        for m in measures:
+            for note in m.iter():
+                if note.tag.split("}")[-1] == "note":
+                    for pitch in list(note):
+                        if pitch.tag.split("}")[-1] == "pitch":
+                            for oct_el in list(pitch):
+                                if oct_el.tag.split("}")[-1] == "octave" and oct_el.text:
+                                    try:
+                                        oct_els.append((oct_el, int(oct_el.text.strip())))
+                                    except ValueError:
+                                        pass
+        if len(oct_els) >= 4:
+            low_cnt = sum(1 for _, v in oct_els if v <= 3)
+            if low_cnt / float(len(oct_els)) >= 0.70:
+                for oct_el, v in oct_els:
+                    oct_el.text = str(v + 1)
 
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode")
-
 
 def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
     """music21 재변형 없이 homr이 생성한 원본 <measure>들을 XML 트리 수준에서 직접 이어 붙입니다."""
