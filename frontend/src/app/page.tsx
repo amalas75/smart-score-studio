@@ -809,15 +809,36 @@ export default function MusicStudio() {
     formData.append("file", file);
 
     try {
-      const res = await fetch(`${API_BASE}/api/upload`, {
+      const startRes = await fetch(`${API_BASE}/api/upload/async`, {
         method: "POST",
         body: formData,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.detail || "파일 변환에 실패했습니다.");
+      const startData = await startRes.json();
+      if (!startRes.ok || !startData.job_id) {
+        alert(startData.detail || "파일 업로드에 실패했습니다.");
         setUploadStatus("");
         return;
+      }
+
+      let data: any = null;
+      while (true) {
+        await new Promise((r) => setTimeout(r, 3000));
+        const pollRes = await fetch(`${API_BASE}/api/jobs/${startData.job_id}`);
+        const pollData = await pollRes.json();
+        if (!pollRes.ok) {
+          alert(pollData.detail || "작업 상태 확인에 실패했습니다.");
+          setUploadStatus("");
+          return;
+        }
+        if (pollData.status === "done") {
+          data = pollData;
+          break;
+        }
+        if (pollData.status === "error") {
+          alert(pollData.detail || "파일 변환에 실패했습니다.");
+          setUploadStatus("");
+          return;
+        }
       }
 
       setSemitones(0);

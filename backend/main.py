@@ -1236,8 +1236,9 @@ async def upload_score(file: UploadFile = File(...)):
                 else:
                     im = im.convert("RGB")
 
-                if im.width < 1200:
-                    im = im.resize((im.width * 2, im.height * 2), Image.Resampling.LANCZOS)
+                if im.width > 1250:
+                    new_h = int(im.height * (1250 / im.width))
+                    im = im.resize((1250, new_h), Image.Resampling.LANCZOS)
 
                 clean_img_path = os.path.join(tmpdir, "clean_input.png")
                 im.save(clean_img_path, "PNG")
@@ -1250,7 +1251,7 @@ async def upload_score(file: UploadFile = File(...)):
                 if len(doc) == 0:
                     raise HTTPException(status_code=400, detail="빈 PDF 파일입니다.")
                 page = doc[0]
-                pix = page.get_pixmap(dpi=250)
+                pix = page.get_pixmap(dpi=160)
                 img_path = os.path.join(tmpdir, "page_1.png")
                 pix.save(img_path)
                 doc.close()
@@ -1819,6 +1820,51 @@ async def export_midi(xml_data: str = Form(...), bpm: int = Form(100)):
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"MIDI 변환 오류: {str(e)}")
+
+
+import uuid
+import threading
+
+OMR_JOBS: dict = {}
+
+def _run_upload_job(job_id: str, filename: str, content: bytes):
+    import asyncio
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+    import io
+    try:
+        OMR_JOBS[job_id]["status"] = "processing"
+        fake_file = StarletteUploadFile(filename=filename, file=io.BytesIO(content))
+        res = asyncio.run(upload_score(fake_file))
+        OMR_JOBS[job_id] = {"status": "done", "result": res}
+    except HTTPException as he:
+        OMR_JOBS[job_id] = {"status": "error", "detail": he.detail}
+    except Exception as e:
+        OMR_JOBS[job_id] = {"status": "error", "detail": f"악보 변환 오류: {str(e)}"}
+
+@app.post("/api/upload/async")
+async def upload_score_async(file: UploadFile = File(...)):
+    filename = file.filename or "uploaded_score"
+    content = await file.read()
+    job_id = uuid.uuid4().hex
+    OMR_JOBS[job_id] = {"status": "queued"}
+    t = threading.Thread(target=_run_upload_job, args=(job_id, filename, content), daemon=True)
+    t.start()
+    return {"job_id": job_id}
+
+@app.get("/api/jobs/{job_id}")
+async def get_upload_job(job_id: str):
+    job = OMR_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+    if job["status"] == "done":
+        data = job["result"]
+        OMR_JOBS.pop(job_id, None)
+        return {"status": "done", **data}
+    if job["status"] == "error":
+        detail = job.get("detail", "변환 실패")
+        OMR_JOBS.pop(job_id, None)
+        return {"status": "error", "detail": detail}
+    return {"status": job["status"]}
 
 @app.get("/health")
 def health_check():
