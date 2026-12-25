@@ -698,6 +698,9 @@ async def get_sample_score():
 
 
 
+import threading
+_WORKER_LOCK = threading.Lock()
+
 def delegate_omr_to_worker(img_path: str) -> str | None:
     import urllib.request, urllib.error, uuid, json
     worker_url = os.environ.get("OMR_WORKER_URL", "").strip().strip("[]()").rstrip("/")
@@ -722,9 +725,10 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=600.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data.get("xml")
+        with _WORKER_LOCK:
+            with urllib.request.urlopen(req, timeout=600.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("xml")
     except urllib.error.HTTPError as he:
         err_body = he.read().decode("utf-8", errors="ignore")
         raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
@@ -994,7 +998,7 @@ def enhance_score_image(pil_img):
     import numpy as np
 
     w, h = pil_img.size
-    target_w = 2600
+    target_w = 1600
     if w < target_w:
         scale = target_w / float(w)
         pil_img = pil_img.resize((target_w, int(h * scale)), Image.Resampling.LANCZOS)
