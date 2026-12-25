@@ -1124,6 +1124,21 @@ def merge_musicxml_list(xml_list: list[str], work_dir: str) -> str:
 
 
 def run_homr_on_image(img_path: str, work_dir: str) -> str:
+    import gc
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["ORT_INTRA_OP_NUM_THREADS"] = "1"
+    try:
+        from PIL import Image
+        with Image.open(img_path) as im:
+            if im.width > 1100:
+                new_h = int(im.height * (1100 / im.width))
+                im = im.resize((1100, new_h), Image.Resampling.LANCZOS)
+                im.save(img_path)
+    except Exception:
+        pass
+    gc.collect()
     # 원본 전체 이미지가 들어왔을 때만 단 단위 분할 수행 (이미 분할된 chunk는 재분할 방지)
     if not os.path.basename(img_path).startswith("chunk_"):
         chunks = split_score_into_chunks(img_path, work_dir)
