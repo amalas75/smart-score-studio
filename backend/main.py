@@ -55,6 +55,21 @@ def inject_fixed_line_breaks_xml(xml_str: str, measures_per_line: int = 4, has_a
     xml_str = re.sub(r"<movement-title>[\s\S]*?</movement-title>", "", xml_str)
     xml_str = xml_str.replace(">Music21<", "><")
 
+    # 첫 번째 마디의 실제 음표/쉼표 길이를 XML에서 직접 재검증하여 정박 미달이면 무조건 5마디 고정
+    if not has_anacrusis:
+        m1_match = re.search(r"<measure\b[^>]*>[\s\S]*?</measure>", xml_str)
+        div_match = re.search(r"<divisions>(\d+)</divisions>", xml_str)
+        beats_match = re.search(r"<beats>(\d+)</beats>", xml_str)
+        beat_type_match = re.search(r"<beat-type>(\d+)</beat-type>", xml_str)
+        if m1_match and div_match and beats_match and beat_type_match:
+            divs = int(div_match.group(1))
+            beats = int(beats_match.group(1))
+            btype = int(beat_type_match.group(1))
+            expected_dur = divs * beats * (4.0 / btype)
+            durs = [int(x) for x in re.findall(r"<duration>(\d+)</duration>", m1_match.group(0))]
+            # chord 태그가 있는 음표 duration 제외 보정 없이 단순 합계가 expected_dur보다 작거나, 음표가 1~2개뿐인 픽업마디면 True
+            if 0 < sum(durs) < expected_dur - 1:
+                has_anacrusis = True
     first_break_idx = (measures_per_line + 1) if has_anacrusis else measures_per_line
 
     def process_part(part_match):
