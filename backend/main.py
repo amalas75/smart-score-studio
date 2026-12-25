@@ -722,7 +722,7 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
+        with urllib.request.urlopen(req, timeout=600.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return data.get("xml")
     except urllib.error.HTTPError as he:
