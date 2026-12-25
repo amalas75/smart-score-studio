@@ -998,7 +998,7 @@ def enhance_score_image(pil_img):
     import numpy as np
 
     w, h = pil_img.size
-    target_w = 1600
+    target_w = 1800
     if w < target_w:
         scale = target_w / float(w)
         pil_img = pil_img.resize((target_w, int(h * scale)), Image.Resampling.LANCZOS)
