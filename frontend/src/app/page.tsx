@@ -1461,27 +1461,33 @@ export default function MusicStudio() {
                 const mm = String(Math.floor(uploadElapsed / 60)).padStart(2, "0");
                 const ss = String(uploadElapsed % 60).padStart(2, "0");
                 return (
-                  <div className="w-full max-w-sm bg-white border border-indigo-100 shadow-lg rounded-2xl p-5 space-y-3">
-                    <div className="flex items-center justify-between text-xs font-bold text-indigo-600">
-                      <span>AI 악보 변환 진행 중</span>
-                      <span>{pct}% ({mm}:{ss})</span>
+                  <div className="w-full max-w-sm bg-[#181818] border border-white/10 shadow-2xl rounded-2xl p-5 space-y-3 text-left">
+                    <div className="flex items-center justify-between text-xs font-bold text-[#1ED760]">
+                      <span className="flex items-center gap-2">
+                        <span className="w-2 h-2 rounded-full bg-[#1ED760] animate-pulse" />
+                        AI 악보 변환 진행 중
+                      </span>
+                      <span className="tabular-nums">{pct}% ({mm}:{ss})</span>
                     </div>
-                    <div className="w-full h-2.5 bg-indigo-100 rounded-full overflow-hidden">
+                    <div className="w-full h-2 bg-[#2A2A2A] rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-indigo-600 rounded-full transition-all duration-700 ease-out"
+                        className="h-full bg-[#1ED760] rounded-full transition-all duration-700 ease-out"
                         style={{ width: `${pct}%` }}
                       />
                     </div>
-                    <p className="text-xs font-medium text-gray-700">{stepText}</p>
-                    <p className="text-[11px] text-gray-400">
+                    <p className="text-xs font-medium text-[#E5E5E5]">{stepText}</p>
+                    <p className="text-[11px] text-neutral-400">
                       보통 15~35초 소요됩니다 (첫 실행 또는 고해상도 악보는 최대 1분)
                     </p>
                   </div>
                 );
               })() : (
-                <span className="text-sm font-semibold text-indigo-600">
-                  악보 및 반주를 계산 중입니다...
-                </span>
+                <div className="bg-[#181818] border border-white/10 shadow-xl rounded-xl px-4 py-3 flex items-center gap-2.5">
+                  <span className="w-2 h-2 rounded-full bg-[#1ED760] animate-pulse" />
+                  <span className="text-xs font-semibold text-[#E5E5E5]">
+                    악보 및 반주를 계산 중입니다...
+                  </span>
+                </div>
               )}
             </div>
           )}
