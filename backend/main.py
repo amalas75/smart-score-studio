@@ -702,15 +702,12 @@ import threading
 _WORKER_LOCK = threading.Lock()
 
 def delegate_omr_to_worker(img_path: str) -> str | None:
-    import urllib.request, urllib.error, uuid, json
-    worker_url = os.environ.get("OMR_WORKER_URL", "").strip().strip("[]()").rstrip("/")
+    worker_url = os.environ.get("OMR_WORKER_URL", "").strip().rstrip("/")
     if not worker_url:
         return None
-    import urllib.request, urllib.error, uuid, json
+    import uuid, json, time, urllib.request
     boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
-    filename = os.path.basename(img_path) or "upload.png"
-    if "." not in filename:
-        filename += ".png"
+    filename = os.path.basename(img_path)
     with open(img_path, "rb") as f:
         file_bytes = f.read()
     body = (
@@ -718,21 +715,41 @@ def delegate_omr_to_worker(img_path: str) -> str | None:
         f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
         f"Content-Type: image/png\r\n\r\n"
     ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    # 1. Cloudflare 100초(HTTP 524) 제한 우회를 위해 비동기 접수(/api/upload-async) 사용
     req = urllib.request.Request(
-        f"{worker_url}/api/upload",
+        f"{worker_url}/api/upload-async",
         data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "SmartScoreStudio-Gateway/1.0",
+        },
         method="POST",
     )
-    try:
-        with _WORKER_LOCK:
-            with urllib.request.urlopen(req, timeout=600.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data.get("xml")
-    except urllib.error.HTTPError as he:
-        err_body = he.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"OMR 워커 HTTP {he.code} 오류: {err_body}")
+    with urllib.request.urlopen(req, timeout=60.0) as resp:
+        submit_data = json.loads(resp.read().decode("utf-8"))
+    job_id = submit_data.get("job_id")
+    if not job_id:
+        return submit_data.get("xml")
 
+    # 2. 3초 간격 짧은 폴링으로 완료 대기 (매 요청이 0.2초 내 응답하므로 HTTP 524 원천 차단)
+    deadline = time.time() + 600.0
+    while time.time() < deadline:
+        time.sleep(3.0)
+        poll_req = urllib.request.Request(
+            f"{worker_url}/api/jobs/{job_id}",
+            headers={"User-Agent": "SmartScoreStudio-Gateway/1.0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(poll_req, timeout=30.0) as poll_resp:
+            job_data = json.loads(poll_resp.read().decode("utf-8"))
+        status = job_data.get("status")
+        if status == "done":
+            res = job_data.get("result") or {}
+            return res.get("xml")
+        if status == "error":
+            raise RuntimeError(job_data.get("error") or "원격 OMR 워커 처리 오류")
+    raise RuntimeError("원격 OMR 워커 비동기 작업 대기 시간(600초) 초과")
 
 def _detect_true_staves(ink):
     """실제 5줄 오선(System) 영역만 정확히 검출합니다."""
