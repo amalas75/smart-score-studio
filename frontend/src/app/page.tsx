@@ -587,8 +587,10 @@ export default function MusicStudio() {
     osmd.zoom = isMobile ? Math.max(0.34, (boxWidth / 880) * (isDense ? 0.86 : 0.96)) : desktopZoom;
 
     rules.SoftmaxFactorVexFlow = isMobile ? 6 : 15;
-    rules.VoiceSpacingMultiplierVexflow = isMobile ? 0.50 : isDense ? 0.65 : 0.78;
-    rules.VoiceSpacingAddendVexflow = isMobile ? 0.8 : isDense ? 1.5 : 2.2;
+    const hasFiveMeasureSystem = (renderedXml || "").includes('<print new-system="yes"/>') && (renderedXml || "").split('<print new-system="yes"/>')[0].split("<measure").length - 1 >= 5;
+    const effectiveDense = isDense || hasFiveMeasureSystem;
+    rules.VoiceSpacingMultiplierVexflow = isMobile ? 0.46 : effectiveDense ? 0.58 : 0.78;
+    rules.VoiceSpacingAddendVexflow = isMobile ? 0.6 : effectiveDense ? 1.1 : 2.2;
     rules.NewSystemAtXMLNewSystemAttribute = true;
     rules.NewPageAtXMLNewPageAttribute = false;
 
