@@ -6,3 +6,4 @@ pymupdf
 pillow
 numpy
 homr
+httpx
